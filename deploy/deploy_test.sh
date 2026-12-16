@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercita code-reviewer-deploy.sh com git real e sudo/curl falsos.
+# Exercita code-reviewer-deploy.sh com git real e kubectl/curl falsos.
 set -euo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/code-reviewer-deploy.sh"
@@ -12,9 +12,9 @@ fail() { echo "FALHOU: $1" >&2; exit 1; }
 
 log="$tmp/calls.log"
 mkdir "$tmp/bin" "$tmp/app"
-printf '#!/bin/sh\necho "sudo args=$*" >> "%s"\n' "$log" > "$tmp/bin/sudo"
+printf '#!/bin/sh\necho "kubectl args=$*" >> "%s"\n' "$log" > "$tmp/bin/kubectl"
 printf '#!/bin/sh\necho "curl args=$*" >> "%s"\nexit "$(cat "%s/health" 2>/dev/null || echo 0)"\n' "$log" "$tmp" > "$tmp/bin/curl"
-chmod +x "$tmp/bin/sudo" "$tmp/bin/curl"
+chmod +x "$tmp/bin/kubectl" "$tmp/bin/curl"
 
 git init -q --bare -b main "$tmp/remote.git"
 git clone -q "$tmp/remote.git" "$tmp/dev" 2>/dev/null
@@ -69,7 +69,7 @@ run "$sha $sum" || fail "deploy válido falhou"
 [ -x "$app/code-reviewer" ] || fail "binário novo sem permissão de execução"
 [ "$(stat -c %a "$app/code-reviewer")" = 755 ] || fail "binário novo sem modo 755, cr-app não executaria"
 [ "$(cat "$app/.env")" = 'SEGREDO=1' ] || fail ".env foi alterado"
-grep -q '^sudo args=-n systemctl restart code-reviewer$' "$log" || fail "reinício ausente"
+grep -q '^kubectl args=--kubeconfig .* -n code-reviewer delete pod -l app=code-reviewer --wait=true --timeout=120s$' "$log" || fail "reinício ausente"
 tail -n1 "$log" | grep -q '^curl .*/healthz' || fail "health check não foi o último passo"
 [ "$(leftovers)" = 0 ] || fail "ficou arquivo temporário depois do deploy"
 
@@ -82,7 +82,7 @@ git -C "$tmp/dev" push -q origin main
 sha3="$(git -C "$tmp/dev" rev-parse HEAD)"
 if run "$sha3 $(sha256sum "$tmp/v3" | cut -d' ' -f1)" "$tmp/v3"; then fail "deploy passou com health check falhando"; fi
 [ "$(binary)" = binario-v2 ] || fail "não voltou ao binário anterior"
-[ "$(grep -c '^sudo args=-n systemctl restart code-reviewer$' "$log")" = 2 ] || fail "não reiniciou depois de voltar"
+[ "$(grep -c '^kubectl args=.* -n code-reviewer delete pod -l app=code-reviewer ' "$log")" = 2 ] || fail "não reiniciou depois de voltar"
 
 # Conexão SSH caindo durante o health check de um binário ruim: o rollback ainda precisa acontecer.
 : > "$log"
@@ -93,6 +93,6 @@ sha4="$(git -C "$tmp/dev" rev-parse HEAD)"
 SSH_ORIGINAL_COMMAND="$sha4 $(sha256sum "$tmp/v4" | cut -d' ' -f1)" APP_DIR="$app" REPO_URL="$tmp/remote.git" PATH="$tmp/bin:$PATH" \
   bash "$script" < "$tmp/v4" 2>&1 | true || true
 [ "$(binary)" = binario-v2 ] || fail "conexão perdida impediu a volta ao binário anterior"
-[ "$(grep -c '^sudo args=-n systemctl restart code-reviewer$' "$log")" = 2 ] || fail "conexão perdida impediu o reinício depois de voltar"
+[ "$(grep -c '^kubectl args=.* -n code-reviewer delete pod -l app=code-reviewer ' "$log")" = 2 ] || fail "conexão perdida impediu o reinício depois de voltar"
 
 echo "deploy_test: ok"

@@ -1,0 +1,112 @@
+# Code Reviewer no cluster k3s, no nó "code-reviewer" (Micro amd64), onde já rodava como serviço.
+# O binário continua sendo o que o CI entrega em /opt/code-reviewer (com o SDK privado, por isso
+# não há imagem publicada): o pod roda esse arquivo numa imagem base com a mesma glibc do build
+# (Ubuntu 24.04). Rede do próprio nó: segue ouvindo na 8080, atrás do nginx da VM, e o health check
+# do deploy (localhost:8080/healthz) não muda.
+#   sudo k3s kubectl apply -f deploy/k8s/code-reviewer.yaml
+# As variáveis do antigo /opt/code-reviewer/.env ficam no Secret code-reviewer-env (criado na VPS).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: code-reviewer
+  labels:
+    pod-security.kubernetes.io/warn: restricted # hostNetwork e hostPath não passam no "baseline"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: code-reviewer
+  namespace: code-reviewer
+  labels: {app: code-reviewer}
+spec:
+  replicas: 1
+  strategy: {type: Recreate} # SQLite e a porta 8080 do nó: nunca dois ao mesmo tempo
+  selector:
+    matchLabels: {app: code-reviewer}
+  template:
+    metadata:
+      labels: {app: code-reviewer}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: code-reviewer
+      tolerations:
+        - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 107 # usuário "code-reviewer" da VM, dono de .env, clients.json e data/
+        runAsGroup: 107
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: code-reviewer
+          image: docker.io/library/ubuntu:24.04
+          workingDir: /opt/code-reviewer # DATABASE_PATH e CLIENTS_CONFIG_PATH são relativos
+          command: ["/opt/code-reviewer/code-reviewer"]
+          envFrom:
+            - secretRef: {name: code-reviewer-env}
+          readinessProbe:
+            httpGet: {host: 127.0.0.1, path: /healthz, port: 8080}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {host: 127.0.0.1, path: /healthz, port: 8080}
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: app, mountPath: /opt/code-reviewer}
+            - {name: certificados, mountPath: /etc/ssl/certs, readOnly: true} # HTTPS para os provedores de IA
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: app
+          hostPath: {path: /opt/code-reviewer, type: Directory}
+        - name: certificados
+          hostPath: {path: /etc/ssl/certs, type: Directory}
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+---
+# Conta do deploy (deploy/code-reviewer-deploy.sh): só recria o pod depois de trocar o binário.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: code-reviewer-deploy
+  namespace: code-reviewer
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: code-reviewer-deploy
+  namespace: code-reviewer
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: code-reviewer-deploy
+  namespace: code-reviewer
+subjects:
+  - {kind: ServiceAccount, name: code-reviewer-deploy, namespace: code-reviewer}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: code-reviewer-deploy
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: code-reviewer-deploy-token
+  namespace: code-reviewer
+  annotations:
+    kubernetes.io/service-account.name: code-reviewer-deploy
+type: kubernetes.io/service-account-token

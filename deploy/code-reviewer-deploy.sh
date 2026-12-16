@@ -11,6 +11,8 @@ APP_DIR="${APP_DIR:-/opt/code-reviewer}"
 HEALTH_URL="${HEALTH_URL:-http://localhost:8080/healthz}"
 REPO_URL="${REPO_URL:-https://github.com/PauloFH/code-reviewer.git}"
 MAX_BYTES="${MAX_BYTES:-314572800}"
+# O serviço roda no cluster k3s (deploy/k8s/code-reviewer.yaml); a conta do deploy só recria o pod.
+KUBECONFIG_DEPLOY="${KUBECONFIG_DEPLOY:-$HOME/.kube/code-reviewer-deploy.yaml}"
 
 request="${SSH_ORIGINAL_COMMAND:-}"
 if [[ ! "$request" =~ ^([0-9a-f]{40})\ ([0-9a-f]{64})$ ]]; then
@@ -55,7 +57,8 @@ mv -f "$new" code-reviewer
 # A partir daqui, nenhuma falha pode encerrar o script antes do rollback.
 set +e
 
-restart() { sudo -n systemctl restart code-reviewer; }
+# O pod roda o binário de $APP_DIR: recriá-lo sobe o arquivo novo.
+restart() { kubectl --kubeconfig "$KUBECONFIG_DEPLOY" -n code-reviewer delete pod -l app=code-reviewer --wait=true --timeout=120s; }
 # Com Type=simple, o restart retorna sucesso mesmo se o binário novo cair no boot.
 healthy() { curl -fsS -o /dev/null --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 "$HEALTH_URL"; }
 
