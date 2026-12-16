@@ -62,7 +62,7 @@ func TestNewEncryptorInvalidKey(t *testing.T) {
 }
 
 func TestRepoFieldHelpersRequireKey(t *testing.T) {
-	r := &SQLiteRepository{} // no encryptor configured
+	r := &Repository{} // no encryptor configured
 	if _, err := r.encryptField("secret"); err != ErrNoEncryptionKey {
 		t.Fatalf("encryptField without key: got %v want ErrNoEncryptionKey", err)
 	}

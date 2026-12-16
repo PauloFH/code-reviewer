@@ -42,7 +42,7 @@ func (r record[T]) List() ([]T, error) {
 }
 
 func (r record[T]) Get(id int64) (*T, error) {
-	v, err := r.scan(r.db.QueryRow(r.selectSQL()+` WHERE id=?`, id))
+	v, err := r.scan(r.db.QueryRow(r.selectSQL()+` WHERE id=$1`, id))
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -54,17 +54,19 @@ func (r record[T]) Create(v T) (*T, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := now()
-	res, err := r.db.Exec(
+	var p params
+	marks := make([]string, len(vals))
+	for i, v := range vals {
+		marks[i] = p.add(v)
+	}
+	t := p.add(now())
+	var id int64
+	err = r.db.QueryRow(
 		`INSERT INTO `+r.table+`(`+strings.Join(r.columns, ", ")+`, created_at, updated_at) VALUES(`+
-			strings.Repeat("?, ", len(r.columns))+`?, ?)`,
-		append(vals, t, t)...)
+			strings.Join(marks, ", ")+`, `+t+`, `+t+`) RETURNING id`,
+		p.args...).Scan(&id)
 	if err != nil {
 		return nil, r.writeErr(vals, err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
 	}
 	return r.Get(id)
 }
@@ -74,9 +76,14 @@ func (r record[T]) Update(id int64, v T) (*T, error) {
 	if err != nil {
 		return nil, err
 	}
+	var p params
+	sets := make([]string, len(vals))
+	for i, v := range vals {
+		sets[i] = r.columns[i] + "=" + p.add(v)
+	}
 	err = affectedOne(r.db.Exec(
-		`UPDATE `+r.table+` SET `+strings.Join(r.columns, "=?, ")+`=?, updated_at=? WHERE id=?`,
-		append(vals, now(), id)...))
+		`UPDATE `+r.table+` SET `+strings.Join(sets, ", ")+`, updated_at=`+p.add(now())+` WHERE id=`+p.add(id),
+		p.args...))
 	if err != nil {
 		return nil, r.writeErr(vals, err)
 	}
@@ -84,7 +91,7 @@ func (r record[T]) Update(id int64, v T) (*T, error) {
 }
 
 func (r record[T]) Delete(id int64) error {
-	return affectedOne(r.db.Exec(`DELETE FROM `+r.table+` WHERE id=?`, id))
+	return affectedOne(r.db.Exec(`DELETE FROM `+r.table+` WHERE id=$1`, id))
 }
 
 func (r record[T]) writeErr(vals []any, err error) error {

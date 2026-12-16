@@ -66,7 +66,7 @@ func (e *encryptor) decrypt(b64 string) (string, error) {
 }
 
 // encryptField encrypts a possibly-empty secret. Empty stays empty (no key needed).
-func (r *SQLiteRepository) encryptField(plaintext string) (string, error) {
+func (r *Repository) encryptField(plaintext string) (string, error) {
 	if plaintext == "" {
 		return "", nil
 	}
@@ -77,7 +77,7 @@ func (r *SQLiteRepository) encryptField(plaintext string) (string, error) {
 }
 
 // decryptField decrypts a possibly-empty stored secret. Empty stays empty.
-func (r *SQLiteRepository) decryptField(b64 string) (string, error) {
+func (r *Repository) decryptField(b64 string) (string, error) {
 	if b64 == "" {
 		return "", nil
 	}
@@ -87,7 +87,7 @@ func (r *SQLiteRepository) decryptField(b64 string) (string, error) {
 	return r.enc.decrypt(b64)
 }
 
-func (r *SQLiteRepository) encryptEach(fields ...*string) error {
+func (r *Repository) encryptEach(fields ...*string) error {
 	for _, f := range fields {
 		v, err := r.encryptField(*f)
 		if err != nil {
@@ -98,7 +98,7 @@ func (r *SQLiteRepository) encryptEach(fields ...*string) error {
 	return nil
 }
 
-func (r *SQLiteRepository) decryptEach(fields ...*string) error {
+func (r *Repository) decryptEach(fields ...*string) error {
 	for _, f := range fields {
 		v, err := r.decryptField(*f)
 		if err != nil {

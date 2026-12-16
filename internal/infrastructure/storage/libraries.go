@@ -45,11 +45,11 @@ func newReviewProfileLibrary(db *sql.DB) scopedLibrary[domain.ReviewProfile] {
 
 type aiConfigLibrary struct {
 	scopedLibrary[domain.AIConfig]
-	r *SQLiteRepository
+	r *Repository
 }
 
 // newAIConfigLibrary stores api_key and the OAuth tokens encrypted.
-func newAIConfigLibrary(r *SQLiteRepository) aiConfigLibrary {
+func newAIConfigLibrary(r *Repository) aiConfigLibrary {
 	return aiConfigLibrary{
 		r: r,
 		scopedLibrary: scopedLibrary[domain.AIConfig]{
@@ -92,7 +92,7 @@ func (l aiConfigLibrary) UpdateOAuthTokens(id int64, access, refresh string, exp
 	if err := l.r.encryptEach(&access, &refresh); err != nil {
 		return err
 	}
-	return affectedOne(l.r.db.Exec(`UPDATE ai_configs SET oauth_access_enc=?, oauth_refresh_enc=?, oauth_expires_at=?, updated_at=? WHERE id=?`,
+	return affectedOne(l.r.db.Exec(`UPDATE ai_configs SET oauth_access_enc=$1, oauth_refresh_enc=$2, oauth_expires_at=$3, updated_at=$4 WHERE id=$5`,
 		access, refresh, nullTime(expiresAt), now(), id))
 }
 

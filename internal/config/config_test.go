@@ -8,6 +8,7 @@ import (
 )
 
 func TestLoad_UsesGeminiDefaults(t *testing.T) {
+	t.Setenv("DATABASE_URL", testDatabaseURL)
 	t.Setenv("AI_PROVIDER", "gemini")
 	t.Setenv("GEMINI_API_KEY", "gemini-key")
 	t.Setenv("AI_TOKEN", "")
@@ -39,6 +40,7 @@ func TestLoad_UsesGeminiDefaults(t *testing.T) {
 }
 
 func TestLoad_GeminiEnvOverridesLegacyAIEnv(t *testing.T) {
+	t.Setenv("DATABASE_URL", testDatabaseURL)
 	t.Setenv("AI_PROVIDER", "gemini")
 	t.Setenv("GEMINI_API_KEY", "gemini-key")
 	t.Setenv("AI_TOKEN", "ai-token")
@@ -64,6 +66,7 @@ func TestLoad_GeminiEnvOverridesLegacyAIEnv(t *testing.T) {
 }
 
 func TestLoad_ChatCompletionsProvider(t *testing.T) {
+	t.Setenv("DATABASE_URL", testDatabaseURL)
 	t.Setenv("AI_PROVIDER", "chat_completions")
 	t.Setenv("AI_BASE_URL", "https://chat.example")
 	t.Setenv("AI_TOKEN", "chat-token")
@@ -92,6 +95,7 @@ func TestLoad_ChatCompletionsProvider(t *testing.T) {
 }
 
 func TestLoad_ClaudeAliasUsesChatCompletionsWire(t *testing.T) {
+	t.Setenv("DATABASE_URL", testDatabaseURL)
 	t.Setenv("AI_PROVIDER", "claude")
 	t.Setenv("AI_BASE_URL", "https://proxy.example")
 	t.Setenv("AI_TOKEN", "tok")
@@ -118,5 +122,26 @@ func TestLoadReportsMissingRequiredEnv(t *testing.T) {
 	t.Setenv("AI_TOKEN", "")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AI_BASE_URL") {
 		t.Fatalf("Load() error = %v, want one naming AI_BASE_URL", err)
+	}
+}
+
+const testDatabaseURL = "postgres://u:p@localhost:5432/db"
+
+func TestLoadRequiresDatabaseURL(t *testing.T) {
+	t.Setenv("AI_PROVIDER", "chat_completions")
+	t.Setenv("AI_BASE_URL", "https://chat.example")
+	t.Setenv("AI_TOKEN", "tok")
+	t.Setenv("DATABASE_URL", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("Load() error = %v, want one naming DATABASE_URL", err)
+	}
+
+	t.Setenv("DATABASE_URL", testDatabaseURL)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Database.URL != testDatabaseURL {
+		t.Fatalf("Database.URL = %q, want DATABASE_URL", cfg.Database.URL)
 	}
 }

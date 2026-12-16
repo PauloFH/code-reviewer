@@ -60,7 +60,8 @@ type DashboardConfig struct {
 }
 
 type DatabaseConfig struct {
-	Path string
+	// URL is the PostgreSQL connection string (DATABASE_URL).
+	URL string
 }
 
 type LogConfig struct {
@@ -100,6 +101,11 @@ func Load() (*Config, error) {
 	fallbackAI.PricePerMInputTokens = priceInput
 	fallbackAI.PricePerMOutputTokens = priceOutput
 
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		return nil, fmt.Errorf("DATABASE_URL is required (postgres://user:password@host:5432/db)")
+	}
+
 	cfg := &Config{
 		App: AppConfig{
 			Port: getEnv("APP_PORT", "8080"),
@@ -107,7 +113,7 @@ func Load() (*Config, error) {
 		},
 		AI: fallbackAI,
 		Database: DatabaseConfig{
-			Path: getEnv("DATABASE_PATH", "./data/reviewer.db"),
+			URL: databaseURL,
 		},
 		Log: LogConfig{
 			Level: getEnv("LOG_LEVEL", "info"),

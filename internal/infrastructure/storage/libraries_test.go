@@ -67,7 +67,7 @@ func checkResolution[T any](t *testing.T, lib domain.ScopedLibrary[T], a, b int6
 }
 
 // clearAssignments drops the global defaults the migrations seed.
-func clearAssignments(t *testing.T, repo *SQLiteRepository, deleteSQL string) {
+func clearAssignments(t *testing.T, repo *Repository, deleteSQL string) {
 	t.Helper()
 	if _, err := repo.db.Exec(deleteSQL); err != nil {
 		t.Fatal(err)

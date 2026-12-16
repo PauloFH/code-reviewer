@@ -8,11 +8,12 @@ import (
 	"github.com/paulofh/code-reviewer/internal/domain"
 )
 
-func (r *SQLiteRepository) ClaimReview(clientName, projectRef string, mrIID, mrID int64, username string) (bool, error) {
+func (r *Repository) ClaimReview(clientName, projectRef string, mrIID, mrID int64, username string) (bool, error) {
 	result, err := r.db.Exec(`
-		INSERT OR IGNORE INTO reviewed_merge_requests
+		INSERT INTO reviewed_merge_requests
 			(client_name, project_ref, mr_iid, mr_id, reviewed_user, reviewed_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (client_name, project_ref, mr_iid, reviewed_user) DO NOTHING`,
 		clientName, projectRef, mrIID, mrID, username, now(),
 	)
 	if err != nil {
@@ -25,9 +26,9 @@ func (r *SQLiteRepository) ClaimReview(clientName, projectRef string, mrIID, mrI
 	return claimed == 1, nil
 }
 
-func (r *SQLiteRepository) GetReviewHistory(clientName, projectRef string, mrIID int64, username string) (*domain.ReviewHistory, error) {
+func (r *Repository) GetReviewHistory(clientName, projectRef string, mrIID int64, username string) (*domain.ReviewHistory, error) {
 	var history domain.ReviewHistory
-	err := r.db.QueryRow(`SELECT review_head_sha, review_body FROM reviewed_merge_requests WHERE client_name=? AND project_ref=? AND mr_iid=? AND reviewed_user=?`,
+	err := r.db.QueryRow(`SELECT review_head_sha, review_body FROM reviewed_merge_requests WHERE client_name=$1 AND project_ref=$2 AND mr_iid=$3 AND reviewed_user=$4`,
 		clientName, projectRef, mrIID, username).Scan(&history.HeadSHA, &history.Body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -41,8 +42,8 @@ func (r *SQLiteRepository) GetReviewHistory(clientName, projectRef string, mrIID
 	return &history, nil
 }
 
-func (r *SQLiteRepository) CompleteReview(clientName, projectRef string, mrIID int64, username, headSHA, body string) error {
-	_, err := r.db.Exec(`UPDATE reviewed_merge_requests SET review_head_sha=?, review_body=? WHERE client_name=? AND project_ref=? AND mr_iid=? AND reviewed_user=?`,
+func (r *Repository) CompleteReview(clientName, projectRef string, mrIID int64, username, headSHA, body string) error {
+	_, err := r.db.Exec(`UPDATE reviewed_merge_requests SET review_head_sha=$1, review_body=$2 WHERE client_name=$3 AND project_ref=$4 AND mr_iid=$5 AND reviewed_user=$6`,
 		headSHA, body, clientName, projectRef, mrIID, username)
 	if err != nil {
 		return fmt.Errorf("saving review history: %w", err)
@@ -50,8 +51,8 @@ func (r *SQLiteRepository) CompleteReview(clientName, projectRef string, mrIID i
 	return nil
 }
 
-func (r *SQLiteRepository) ClearReview(clientName, projectRef string, mrIID int64) error {
-	_, err := r.db.Exec(`DELETE FROM reviewed_merge_requests WHERE client_name=? AND project_ref=? AND mr_iid=?`,
+func (r *Repository) ClearReview(clientName, projectRef string, mrIID int64) error {
+	_, err := r.db.Exec(`DELETE FROM reviewed_merge_requests WHERE client_name=$1 AND project_ref=$2 AND mr_iid=$3`,
 		clientName, projectRef, mrIID)
 	if err != nil {
 		return fmt.Errorf("clearing review: %w", err)

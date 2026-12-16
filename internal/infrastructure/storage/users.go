@@ -17,15 +17,15 @@ func scanUser(s scanner) (*domain.User, error) {
 	return &u, nil
 }
 
-func (r *SQLiteRepository) GetByUsername(username string) (*domain.User, error) {
-	return scanUser(r.db.QueryRow(userSelect+` WHERE username=?`, username))
+func (r *Repository) GetByUsername(username string) (*domain.User, error) {
+	return scanUser(r.db.QueryRow(userSelect+` WHERE username=$1`, username))
 }
 
-func (r *SQLiteRepository) GetByID(id int64) (*domain.User, error) {
-	return scanUser(r.db.QueryRow(userSelect+` WHERE id=?`, id))
+func (r *Repository) GetByID(id int64) (*domain.User, error) {
+	return scanUser(r.db.QueryRow(userSelect+` WHERE id=$1`, id))
 }
 
-func (r *SQLiteRepository) ListUsers() ([]domain.User, error) {
+func (r *Repository) ListUsers() ([]domain.User, error) {
 	rows, err := r.db.Query(userSelect + ` ORDER BY username`)
 	if err != nil {
 		return nil, fmt.Errorf("listing users: %w", err)
@@ -42,32 +42,30 @@ func (r *SQLiteRepository) ListUsers() ([]domain.User, error) {
 	return out, rows.Err()
 }
 
-func (r *SQLiteRepository) CreateUser(u domain.User) (*domain.User, error) {
+func (r *Repository) CreateUser(u domain.User) (*domain.User, error) {
 	t := now()
-	res, err := r.db.Exec(`INSERT INTO users(username, password, role, created_at, updated_at) VALUES(?,?,?,?,?)`,
-		u.Username, u.Password, u.Role, t, t)
+	var id int64
+	err := r.db.QueryRow(`INSERT INTO users(username, password, role, created_at, updated_at) VALUES($1,$2,$3,$4,$4) RETURNING id`,
+		u.Username, u.Password, u.Role, t).Scan(&id)
 	if isUnique(err) {
 		return nil, fmt.Errorf("user %q: %w", u.Username, domain.ErrConflict)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("creating user: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
 	return r.GetByID(id)
 }
 
-// keepsASuper is true for the row unless it is the only super user; with
-// one statement per write (and a single connection) the check cannot race.
+// keepsASuper is true for the row unless it is the only super user. It only
+// holds under lockedUserWrite: two writes checking it at once could each see
+// the other super and remove both.
 const keepsASuper = `(role <> 'super' OR (SELECT COUNT(*) FROM users WHERE role = 'super') > 1)`
 
-func (r *SQLiteRepository) UpdateUser(id int64, u domain.User) (*domain.User, error) {
-	err := r.userWrite(id, affectedOne(r.db.Exec(
-		`UPDATE users SET username=?, password=COALESCE(NULLIF(?, ''), password), role=?, updated_at=?
-		 WHERE id=? AND (? = 'super' OR `+keepsASuper+`)`,
-		u.Username, u.Password, u.Role, now(), id, u.Role)))
+func (r *Repository) UpdateUser(id int64, u domain.User) (*domain.User, error) {
+	err := r.userWrite(id, r.lockedUserWrite(
+		`UPDATE users SET username=$1, password=COALESCE(NULLIF($2::text, ''), password), role=$3, updated_at=$4
+		 WHERE id=$5 AND ($3::text = 'super' OR `+keepsASuper+`)`,
+		u.Username, u.Password, u.Role, now(), id))
 	if isUnique(err) {
 		return nil, fmt.Errorf("user %q: %w", u.Username, domain.ErrConflict)
 	}
@@ -77,12 +75,30 @@ func (r *SQLiteRepository) UpdateUser(id int64, u domain.User) (*domain.User, er
 	return r.GetByID(id)
 }
 
-func (r *SQLiteRepository) DeleteUser(id int64) error {
-	return r.userWrite(id, affectedOne(r.db.Exec(`DELETE FROM users WHERE id=? AND `+keepsASuper, id)))
+func (r *Repository) DeleteUser(id int64) error {
+	return r.userWrite(id, r.lockedUserWrite(`DELETE FROM users WHERE id=$1 AND `+keepsASuper, id))
+}
+
+// lockedUserWrite runs one write to users while holding a lock that only other
+// user writes wait for (reads go on), so the last-super check cannot race.
+// A write that matched no row is domain.ErrNotFound.
+func (r *Repository) lockedUserWrite(query string, args ...any) error {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if _, err := tx.Exec(`LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("locking users: %w", err)
+	}
+	if err := affectedOne(tx.Exec(query, args...)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // userWrite tells a missing user from one the last-super rule protected.
-func (r *SQLiteRepository) userWrite(id int64, err error) error {
+func (r *Repository) userWrite(id int64, err error) error {
 	if !errors.Is(err, domain.ErrNotFound) {
 		return err
 	}
@@ -92,8 +108,8 @@ func (r *SQLiteRepository) userWrite(id int64, err error) error {
 	return domain.ErrLastSuper
 }
 
-func (r *SQLiteRepository) CountUsers() (int, error) {
+func (r *Repository) CountUsers() (int, error) {
 	var n int
-	err := r.db.QueryRow(`SELECT COUNT(1) FROM users`).Scan(&n)
+	err := r.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n)
 	return n, err
 }
