@@ -31,15 +31,19 @@ Cloudflare encerra o TLS; o tráfego VM-interna é HTTP simples.
 
 Em produção, o serviço roda no cluster k3s da VPS, no nó `code-reviewer` (a mesma VM), descrito em [`deploy/k8s/code-reviewer.yaml`](../deploy/k8s/code-reviewer.yaml). O que muda em relação às seções de systemd abaixo, que continuam valendo para uma instalação avulsa:
 
-- **O pod roda o binário de `/opt/code-reviewer`**, que o CI continua entregando ali, numa imagem `ubuntu:24.04` (mesma glibc do build). Não há imagem publicada, porque o binário leva o SDK privado. O pod usa a rede do nó, então segue ouvindo na 8080 atrás do Nginx, e `data/`, `clients.json` e os donos dos arquivos não mudam.
+- **O pod roda o binário de `/opt/code-reviewer`**, que o CI continua entregando ali, numa imagem `buildpack-deps:noble-scm` fixada por digest. Ela é Ubuntu 24.04 (mesma glibc do build) com `git` e `ca-certificates`, que as revisões usam. Não há imagem publicada, porque o binário leva o SDK privado. O pod usa a rede do nó, então segue ouvindo na 8080 atrás do Nginx, e `data/`, `clients.json` e os donos dos arquivos não mudam.
 - **As variáveis do `.env` ficam no Secret `code-reviewer-env`** do namespace `code-reviewer`. Depois de mudar o `.env`, recrie o Secret e o pod:
   ```bash
   sudo cat /opt/code-reviewer/.env | ssh vpsarm 'sudo k3s kubectl -n code-reviewer create secret generic code-reviewer-env --from-env-file=/dev/stdin --dry-run=client -o yaml | sudo k3s kubectl apply -f -'
   sudo -u cr-deploy kubectl --kubeconfig /home/cr-deploy/.kube/code-reviewer-deploy.yaml -n code-reviewer delete pod -l app=code-reviewer
   ```
-- **O deploy recria o pod em vez de `systemctl restart`.** O `cr-deploy` usa o kubeconfig `~/.kube/code-reviewer-deploy.yaml`, da conta `code-reviewer-deploy`, que só lista e apaga os pods deste namespace. A regra de sudoers deixou de ser usada.
+- **O deploy zera a réplica e sobe de novo em vez de `systemctl restart`.** Ele espera o processo antigo sair antes de subir o novo, porque o app drena as revisões em andamento e o pod tem 90 s para encerrar. Assim nunca há dois processos no mesmo SQLite. O `cr-deploy` usa o kubeconfig `~/.kube/code-reviewer-deploy.yaml`, da conta `code-reviewer-deploy`, que só escala este Deployment e lê seus pods. A regra de sudoers deixou de ser usada.
+- **Premissas do manifest:** `APP_PORT=8080`; `DATABASE_PATH`, `CLIENTS_CONFIG_PATH` e `WORKSPACE_DIR` dentro de `/opt/code-reviewer`; sem `GITLAB_REPOS_PATH` nem `SANDBOX_IMAGE`. Se o `.env` mudar alguma delas, ajuste as sondas, as montagens ou o acesso ao Docker no manifest antes.
 - **Logs:** `kubectl -n code-reviewer logs deploy/code-reviewer` (no admin do cluster). O kubelet faz a rotação, com bem menos que os 6 meses do journald, e a política de privacidade continua valendo ("até 6 meses").
-- **Voltar ao systemd:** apague o Deployment (`kubectl -n code-reviewer delete deploy code-reviewer`), habilite o `code-reviewer.service` e reinstale a regra de sudoers da seção 16.
+- **Voltar ao systemd:**
+  1. Apague o Deployment (`kubectl -n code-reviewer delete deploy code-reviewer`).
+  2. Volte o script de deploy: `sudo install -m 755 /usr/local/bin/code-reviewer-deploy.bak-systemd /usr/local/bin/code-reviewer-deploy`. Sem isso, o próximo deploy só mexeria no cluster e daria sucesso falso.
+  3. Habilite o `code-reviewer.service` e confira a regra de sudoers da seção 16.
 
 ---
 
