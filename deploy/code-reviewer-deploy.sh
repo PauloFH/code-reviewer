@@ -11,6 +11,8 @@ APP_DIR="${APP_DIR:-/opt/code-reviewer}"
 HEALTH_URL="${HEALTH_URL:-http://localhost:8080/healthz}"
 REPO_URL="${REPO_URL:-https://github.com/PauloFH/code-reviewer.git}"
 MAX_BYTES="${MAX_BYTES:-314572800}"
+# O serviço roda no cluster k3s (deploy/k8s/code-reviewer.yaml); a conta do deploy só recria o pod.
+KUBECONFIG_DEPLOY="${KUBECONFIG_DEPLOY:-$HOME/.kube/code-reviewer-deploy.yaml}"
 
 request="${SSH_ORIGINAL_COMMAND:-}"
 if [[ ! "$request" =~ ^([0-9a-f]{40})\ ([0-9a-f]{64})$ ]]; then
@@ -55,7 +57,21 @@ mv -f "$new" code-reviewer
 # A partir daqui, nenhuma falha pode encerrar o script antes do rollback.
 set +e
 
-restart() { sudo -n systemctl restart code-reviewer; }
+# O pod roda o binário de $APP_DIR. Zera a réplica, espera o processo antigo sair (ele drena as
+# revisões em andamento por até 90 s) e só então sobe o novo: nunca dois processos no mesmo SQLite.
+k() { kubectl --kubeconfig "$KUBECONFIG_DEPLOY" -n code-reviewer "$@"; }
+restart() {
+  k scale deploy/code-reviewer --replicas=0 || return 1
+  for _ in $(seq 60); do
+    if pods="$(k get pods -l app=code-reviewer -o name)" && [ -z "$pods" ]; then
+      k scale deploy/code-reviewer --replicas=1
+      return
+    fi
+    sleep 2
+  done
+  echo "erro: o pod antigo não saiu a tempo" >&2
+  return 1
+}
 # Com Type=simple, o restart retorna sucesso mesmo se o binário novo cair no boot.
 healthy() { curl -fsS -o /dev/null --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 "$HEALTH_URL"; }
 
