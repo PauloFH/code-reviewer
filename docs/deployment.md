@@ -35,9 +35,11 @@ Em produção, o serviço roda no cluster k3s da VPS, no nó `code-reviewer` (a 
 - **As variáveis do `.env` ficam no Secret `code-reviewer-env`** do namespace `code-reviewer`. Depois de mudar o `.env`, recrie o Secret e o pod:
   ```bash
   sudo cat /opt/code-reviewer/.env | ssh vpsarm 'sudo k3s kubectl -n code-reviewer create secret generic code-reviewer-env --from-env-file=/dev/stdin --dry-run=client -o yaml | sudo k3s kubectl apply -f -'
-  sudo -u cr-deploy kubectl --kubeconfig /home/cr-deploy/.kube/code-reviewer-deploy.yaml -n code-reviewer delete pod -l app=code-reviewer
+  k() { sudo -u cr-deploy kubectl --kubeconfig /home/cr-deploy/.kube/code-reviewer-deploy.yaml -n code-reviewer "$@"; }
+  k scale deploy/code-reviewer --replicas=0 && k wait --for=delete pod -l app=code-reviewer --timeout=120s; k scale deploy/code-reviewer --replicas=1
   ```
 - **O deploy zera a réplica e sobe de novo em vez de `systemctl restart`.** Ele espera o processo antigo sair antes de subir o novo, porque o app drena as revisões em andamento e o pod tem 90 s para encerrar. Assim nunca há dois processos no mesmo SQLite. O `cr-deploy` usa o kubeconfig `~/.kube/code-reviewer-deploy.yaml`, da conta `code-reviewer-deploy`, que só escala este Deployment e lê seus pods. A regra de sudoers deixou de ser usada.
+- **Rede:** o pod usa a rede do cluster, e a internet chega pela entrada única (Traefik na `conta2-arm`, rota no repositório `infra-k3s`), que só aceita conexões vindas do Cloudflare. O Service tem IP fixo, `10.43.100.60:8080`, e o health check do deploy usa esse IP.
 - **Premissas do manifest:** `APP_PORT=8080`; `DATABASE_PATH`, `CLIENTS_CONFIG_PATH` e `WORKSPACE_DIR` dentro de `/opt/code-reviewer`; sem `GITLAB_REPOS_PATH` nem `SANDBOX_IMAGE`. Se o `.env` mudar alguma delas, ajuste as sondas, as montagens ou o acesso ao Docker no manifest antes.
 - **Logs:** `kubectl -n code-reviewer logs deploy/code-reviewer` (no admin do cluster). O kubelet faz a rotação, com bem menos que os 6 meses do journald, e a política de privacidade continua valendo ("até 6 meses").
 - **Voltar ao systemd:**

@@ -148,7 +148,7 @@ go run ./cmd/server
 
 Go >= 1.26.10. A lib `git.pauloholanda.com.br/paulorh/sdk-claude-oauth-go` é privada: use `GOPRIVATE=git.pauloholanda.com.br/*` e credencial de leitura no Git. O build Docker exige o segredo `git_token` (`docker compose up --build` lê `CI_GIT_TOKEN` do ambiente do host).
 
-CI e deploy rodam no GitHub Actions (`.github/workflows/ci.yaml`): push no `main` testa e compila em runners hospedados; depois da aprovação no ambiente `production`, envia o binário por SSH ao `deploy/code-reviewer-deploy.sh`, instalado no servidor como comando forçado da chave. O servidor não tem token nem código. Em produção, o serviço roda num pod do cluster k3s (`deploy/k8s/code-reviewer.yaml`) com o binário de `/opt/code-reviewer` e as variáveis num Secret. O deploy zera e volta a réplica em vez de reiniciar o systemd. Preparação em `docs/deployment.md`.
+CI e deploy rodam no GitHub Actions (`.github/workflows/ci.yaml`): push no `main` testa e compila em runners hospedados; depois da aprovação no ambiente `production`, envia o binário por SSH ao `deploy/code-reviewer-deploy.sh`, instalado no servidor como comando forçado da chave. O servidor não tem token nem código. Em produção, o serviço roda num pod do cluster k3s (`deploy/k8s/code-reviewer.yaml`) com o binário de `/opt/code-reviewer` e as variáveis num Secret, atrás da entrada única do cluster. O deploy zera e volta a réplica em vez de reiniciar o systemd. Preparação em `docs/deployment.md`.
 
 ## Rotas
 

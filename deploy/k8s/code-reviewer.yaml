@@ -5,8 +5,8 @@
 # Premissas da configuração atual (.env): APP_PORT=8080, DATABASE_PATH, CLIENTS_CONFIG_PATH e
 # WORKSPACE_DIR dentro de /opt/code-reviewer, sem GITLAB_REPOS_PATH nem SANDBOX_IMAGE. Mudou alguma
 # delas? Ajuste aqui as sondas, as montagens ou o acesso ao Docker antes.
-# Rede do próprio nó: segue ouvindo na 8080, atrás do nginx da VM, e o health check do deploy
-# (localhost:8080/healthz) não muda.
+# Rede de pods, atrás da entrada única do cluster (Traefik na conta2-arm; a rota fica no repositório
+# infra-k3s). O Service tem IP fixo (10.43.100.60): o health check do deploy usa esse IP.
 #   sudo k3s kubectl apply -f deploy/k8s/code-reviewer.yaml
 # As variáveis do antigo /opt/code-reviewer/.env ficam no Secret code-reviewer-env (criado na VPS).
 apiVersion: v1
@@ -14,7 +14,7 @@ kind: Namespace
 metadata:
   name: code-reviewer
   labels:
-    pod-security.kubernetes.io/warn: restricted # hostNetwork e hostPath não passam no "baseline"
+    pod-security.kubernetes.io/warn: restricted # hostPath não passa no "baseline"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -35,8 +35,6 @@ spec:
         kubernetes.io/hostname: code-reviewer
       tolerations:
         - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
       automountServiceAccountToken: false
       enableServiceLinks: false
       # o app espera até 30 s as revisões em andamento ao desligar; 90 s como o systemd dava
@@ -55,11 +53,13 @@ spec:
           command: ["/opt/code-reviewer/code-reviewer"]
           envFrom:
             - secretRef: {name: code-reviewer-env}
+          ports:
+            - {name: http, containerPort: 8080}
           readinessProbe:
-            httpGet: {host: 127.0.0.1, path: /healthz, port: 8080}
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 10
           livenessProbe:
-            httpGet: {host: 127.0.0.1, path: /healthz, port: 8080}
+            httpGet: {path: /healthz, port: http}
             initialDelaySeconds: 20
             periodSeconds: 30
           resources:
@@ -77,6 +77,34 @@ spec:
           hostPath: {path: /opt/code-reviewer, type: Directory}
         - name: tmp
           emptyDir: {sizeLimit: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: code-reviewer
+  namespace: code-reviewer
+spec:
+  clusterIP: 10.43.100.60 # fixo: HEALTH_URL do deploy
+  selector: {app: code-reviewer}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Só a entrada do cluster e o próprio nó (sondas do kubelet e o health check do deploy, 10.42.1.1).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: code-reviewer-so-pela-entrada
+  namespace: code-reviewer
+spec:
+  podSelector: {matchLabels: {app: code-reviewer}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: entrada}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
+        - ipBlock: {cidr: 10.42.1.1/32}
+      ports:
+        - {port: 8080, protocol: TCP}
 ---
 # Conta do deploy (deploy/code-reviewer-deploy.sh): só zera e volta a réplica, para subir o binário novo
 # depois que o processo antigo terminou (nunca dois no mesmo SQLite). Não apaga pods nem lê Secrets.
