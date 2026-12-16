@@ -2,7 +2,7 @@
 # O binário continua sendo o que o CI entrega em /opt/code-reviewer (com o SDK privado, por isso
 # não há imagem publicada): o pod roda esse arquivo numa imagem base com a mesma glibc do build
 # (Ubuntu 24.04) e com o git, que as revisões usam para clonar repositórios.
-# Premissas da configuração atual (.env): APP_PORT=8080, DATABASE_PATH, CLIENTS_CONFIG_PATH e
+# Premissas da configuração atual (.env): APP_PORT=8080 (porta do contêiner, do Service e da NetworkPolicy), DATABASE_PATH, CLIENTS_CONFIG_PATH e
 # WORKSPACE_DIR dentro de /opt/code-reviewer, sem GITLAB_REPOS_PATH nem SANDBOX_IMAGE. Mudou alguma
 # delas? Ajuste aqui as sondas, as montagens ou o acesso ao Docker antes.
 # Rede de pods, atrás da entrada única do cluster (Traefik na conta2-arm; a rota fica no repositório
