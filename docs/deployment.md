@@ -9,21 +9,24 @@ Implantação do Code Reviewer em servidor Linux sem Docker. Recomendado para VM
 
 ## Arquitetura
 
+Produção atual (cluster k3s, seção seguinte):
+
 ```
 Usuário / Plataforma Git
         │ HTTPS
         ▼
   Cloudflare (proxy + TLS)
-        │ HTTP
+        │ HTTPS (certificado de origem do Cloudflare)
         ▼
-   VM porta 80 — Nginx (reverse proxy)
-        │ HTTP interno
+  Entrada única do cluster — Traefik na conta2-arm (só aceita IPs do Cloudflare)
+        │ HTTP pela rede do cluster
         ▼
-  localhost:8080 — code-reviewer (Go)
+  Service 10.43.100.60:8080 — pod do code-reviewer (Go), no nó code-reviewer
 ```
 
-Porta 8080 **não é exposta** para a internet — apenas Nginx acessa internamente.  
-Cloudflare encerra o TLS; o tráfego VM-interna é HTTP simples.
+A porta 8080 **não é exposta** para a internet: a NetworkPolicy só deixa a entrada e o próprio nó chegarem ao pod.
+
+O resto deste guia (a partir da seção 1) descreve a instalação original numa VM com Nginx e systemd, em que o Nginx repassa para `localhost:8080`. Ela continua valendo para montar um servidor do zero.
 
 ---
 
@@ -35,9 +38,11 @@ Em produção, o serviço roda no cluster k3s da VPS, no nó `code-reviewer` (a 
 - **As variáveis do `.env` ficam no Secret `code-reviewer-env`** do namespace `code-reviewer`. Depois de mudar o `.env`, recrie o Secret e o pod:
   ```bash
   sudo cat /opt/code-reviewer/.env | ssh vpsarm 'sudo k3s kubectl -n code-reviewer create secret generic code-reviewer-env --from-env-file=/dev/stdin --dry-run=client -o yaml | sudo k3s kubectl apply -f -'
-  sudo -u cr-deploy kubectl --kubeconfig /home/cr-deploy/.kube/code-reviewer-deploy.yaml -n code-reviewer delete pod -l app=code-reviewer
+  k() { sudo -u cr-deploy kubectl --kubeconfig /home/cr-deploy/.kube/code-reviewer-deploy.yaml -n code-reviewer "$@"; }
+  k scale deploy/code-reviewer --replicas=0 && k wait --for=delete pod -l app=code-reviewer --timeout=120s && k scale deploy/code-reviewer --replicas=1
   ```
 - **O deploy zera a réplica e sobe de novo em vez de `systemctl restart`.** Ele espera o processo antigo sair antes de subir o novo, porque o app drena as revisões em andamento e o pod tem 90 s para encerrar. Assim nunca há dois processos no mesmo SQLite. O `cr-deploy` usa o kubeconfig `~/.kube/code-reviewer-deploy.yaml`, da conta `code-reviewer-deploy`, que só escala este Deployment e lê seus pods. A regra de sudoers deixou de ser usada.
+- **Rede:** o pod usa a rede do cluster, e a internet chega pela entrada única (Traefik na `conta2-arm`, rota no repositório `infra-k3s`), que só aceita conexões vindas do Cloudflare. O Service tem IP fixo, `10.43.100.60:8080`, e o health check do deploy usa esse IP.
 - **Premissas do manifest:** `APP_PORT=8080`; `DATABASE_PATH`, `CLIENTS_CONFIG_PATH` e `WORKSPACE_DIR` dentro de `/opt/code-reviewer`; sem `GITLAB_REPOS_PATH` nem `SANDBOX_IMAGE`. Se o `.env` mudar alguma delas, ajuste as sondas, as montagens ou o acesso ao Docker no manifest antes.
 - **Logs:** `kubectl -n code-reviewer logs deploy/code-reviewer` (no admin do cluster). O kubelet faz a rotação, com bem menos que os 6 meses do journald, e a política de privacidade continua valendo ("até 6 meses").
 - **Voltar ao systemd:**
@@ -473,7 +478,7 @@ command -v git curl flock
 Antes de continuar, resolva o que o `grep` do `.env` mostrar:
 
 - **Caminho fora de `data/`** (`DATABASE_PATH`, `WORKSPACE_DIR`) ou **`CLIENTS_CONFIG_PATH`**: dê acesso a `code-reviewer` nesses caminhos também.
-- **`APP_PORT` diferente de 8080**: ajuste o `HEALTH_URL` no comando da chave, adiante.
+- **`APP_PORT` diferente de 8080**: ajuste o `HEALTH_URL` no comando da chave, adiante. No cluster, a porta também está fixa no manifest (porta do contêiner, Service e NetworkPolicy): mude os três junto.
 - **`GITLAB_REPOS_PATH`**: `code-reviewer` precisa de leitura no `@hashed`; sem isso, a revisão agêntica cai para o clone pela rede.
 - **`SANDBOX_IMAGE`**: a camada `execution` usa Docker, e o grupo `docker` equivale a root. Não adicione `code-reviewer` a esse grupo sem aceitar esse risco; sem o grupo, remova `SANDBOX_IMAGE` do `.env`, ou a IA pode ler o erro de acesso ao Docker como teste falho.
 
@@ -550,7 +555,7 @@ sudo sshd -t && sudo systemctl reload ssh
 unset PUB
 ```
 
-Se `APP_PORT` não for 8080, use `command="HEALTH_URL=http://localhost:<porta>/healthz /usr/local/bin/code-reviewer-deploy"`.
+Se `APP_PORT` não for 8080, use `command="HEALTH_URL=http://localhost:<porta>/healthz /usr/local/bin/code-reviewer-deploy"` no servidor com systemd. No cluster, o health check passa pelo Service: use `HEALTH_URL=http://10.43.100.60:<porta>/healthz`, depois de ajustar a porta no manifest.
 
 Depois, apague a chave local com `rm -rf "$D"`. O script é de root e não se atualiza pelo deploy: se `deploy/code-reviewer-deploy.sh` mudar, reinstale-o com o comando acima. Para voltar a uma versão anterior, use `git revert` no `main`: o script recusa commits superados.
 

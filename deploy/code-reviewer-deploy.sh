@@ -8,7 +8,7 @@ umask 022
 trap '' PIPE HUP
 
 APP_DIR="${APP_DIR:-/opt/code-reviewer}"
-HEALTH_URL="${HEALTH_URL:-http://localhost:8080/healthz}"
+HEALTH_URL="${HEALTH_URL:-http://10.43.100.60:8080/healthz}" # Service do pod no cluster
 REPO_URL="${REPO_URL:-https://github.com/PauloFH/code-reviewer.git}"
 MAX_BYTES="${MAX_BYTES:-314572800}"
 # O serviço roda no cluster k3s (deploy/k8s/code-reviewer.yaml); a conta do deploy só recria o pod.
