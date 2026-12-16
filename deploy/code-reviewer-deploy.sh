@@ -57,8 +57,21 @@ mv -f "$new" code-reviewer
 # A partir daqui, nenhuma falha pode encerrar o script antes do rollback.
 set +e
 
-# O pod roda o binário de $APP_DIR: recriá-lo sobe o arquivo novo.
-restart() { kubectl --kubeconfig "$KUBECONFIG_DEPLOY" -n code-reviewer delete pod -l app=code-reviewer --wait=true --timeout=120s; }
+# O pod roda o binário de $APP_DIR. Zera a réplica, espera o processo antigo sair (ele drena as
+# revisões em andamento por até 90 s) e só então sobe o novo: nunca dois processos no mesmo SQLite.
+k() { kubectl --kubeconfig "$KUBECONFIG_DEPLOY" -n code-reviewer "$@"; }
+restart() {
+  k scale deploy/code-reviewer --replicas=0 || return 1
+  for _ in $(seq 60); do
+    if pods="$(k get pods -l app=code-reviewer -o name)" && [ -z "$pods" ]; then
+      k scale deploy/code-reviewer --replicas=1
+      return
+    fi
+    sleep 2
+  done
+  echo "erro: o pod antigo não saiu a tempo" >&2
+  return 1
+}
 # Com Type=simple, o restart retorna sucesso mesmo se o binário novo cair no boot.
 healthy() { curl -fsS -o /dev/null --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 "$HEALTH_URL"; }
 
