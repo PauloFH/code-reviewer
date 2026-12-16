@@ -8,9 +8,13 @@ services:
       - "${APP_PORT:-8080}:8080"
     env_file:
       - .env
+    environment:
+      DATABASE_URL: postgres://code-reviewer:code-reviewer@postgres:5432/code-reviewer?sslmode=disable
     volumes:
-      - ./data:/app/data
       - ./clients.json:/app/clients.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
@@ -18,6 +22,24 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  # Banco local. Em produção é o banco/pg do cluster (DATABASE_URL no Secret).
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: code-reviewer
+      POSTGRES_PASSWORD: code-reviewer
+      POSTGRES_DB: code-reviewer
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "code-reviewer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres:
 
 secrets:
   # Token de leitura do Gitea para baixar o SDK privado durante o build.

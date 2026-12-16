@@ -1,20 +1,194 @@
-# Code Reviewer no cluster k3s, no nó "code-reviewer" (Micro amd64), onde já rodava como serviço.
-# O binário continua sendo o que o CI entrega em /opt/code-reviewer (com o SDK privado, por isso
-# não há imagem publicada): o pod roda esse arquivo numa imagem base com a mesma glibc do build
-# (Ubuntu 24.04) e com o git, que as revisões usam para clonar repositórios.
-# Premissas da configuração atual (.env): APP_PORT=8080 (porta do contêiner, do Service e da NetworkPolicy), DATABASE_PATH, CLIENTS_CONFIG_PATH e
-# WORKSPACE_DIR dentro de /opt/code-reviewer, sem GITLAB_REPOS_PATH nem SANDBOX_IMAGE. Mudou alguma
-# delas? Ajuste aqui as sondas, as montagens ou o acesso ao Docker antes.
-# Rede de pods, atrás da entrada única do cluster (Traefik na conta2-arm; a rota fica no repositório
-# infra-k3s). O Service tem IP fixo (10.43.100.60): o health check do deploy usa esse IP.
+# Code Reviewer no cluster k3s: imagem própria (ghcr.io/paulofh/code-reviewer, privada, com o SDK
+# privado), dados no PostgreSQL compartilhado (banco/pg) e nada no disco do nó. O pod roda em qualquer
+# nó amd64 (as Micro, com a toleration do taint tamanho=micro).
 #   sudo k3s kubectl apply -f deploy/k8s/code-reviewer.yaml
-# As variáveis do antigo /opt/code-reviewer/.env ficam no Secret code-reviewer-env (criado na VPS).
+# O deploy (deploy/code-reviewer-deploy.sh) só troca a imagem: ele não reaplica este arquivo, e
+# reaplicá-lo volta a imagem para a tag main (a do último merge).
+#
+# Fora deste arquivo, criados na VPS (docs/deployment.md):
+#   - Secret code-reviewer-env: as variáveis do app, com DATABASE_URL e AI_CONFIG_ENC_KEY;
+#   - Secret ghcr-code-reviewer: credencial read:packages para baixar a imagem.
+# Rede de pods, atrás da entrada única do cluster (Traefik na conta2-arm; a rota fica no repositório
+# infra-k3s). O Service tem IP fixo (10.43.100.60).
 apiVersion: v1
 kind: Namespace
 metadata:
   name: code-reviewer
   labels:
-    pod-security.kubernetes.io/warn: restricted # hostPath não passa no "baseline"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# A conta do deploy pode alterar o Deployment. Para que uma chave roubada não rode outra coisa com os
+# segredos do app, o namespace só aceita a imagem do próprio code-reviewer, sem volume do nó, sem a
+# rede ou os processos do nó e sem contêiner privilegiado (o Pod Security barra o pod; esta regra
+# barra já o Deployment, que senão derrubaria o pod atual com o Recreate).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: code-reviewer-imagem-propria
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: code-reviewer}
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, replicasets]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  variables:
+    - name: spec
+      expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
+    - name: propria
+      expression: "['ghcr.io/paulofh/code-reviewer:', 'ghcr.io/paulofh/code-reviewer@sha256:']"
+  validations:
+    - expression: >-
+        variables.spec.containers.all(c, variables.propria.exists(p, c.image.startsWith(p))) &&
+        (!has(variables.spec.initContainers) || variables.spec.initContainers.all(c, variables.propria.exists(p, c.image.startsWith(p))))
+      message: "no namespace code-reviewer só roda imagem ghcr.io/paulofh/code-reviewer"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, has(v.emptyDir))"
+      message: "no namespace code-reviewer só há volumes emptyDir"
+    - expression: >-
+        !(has(variables.spec.hostNetwork) && variables.spec.hostNetwork) &&
+        !(has(variables.spec.hostPID) && variables.spec.hostPID) &&
+        !(has(variables.spec.hostIPC) && variables.spec.hostIPC)
+      message: "no namespace code-reviewer nenhum pod usa a rede ou os processos do nó"
+    - expression: >-
+        variables.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)
+      message: "no namespace code-reviewer nenhum contêiner é privilegiado"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: code-reviewer-imagem-propria
+spec:
+  policyName: code-reviewer-imagem-propria
+  validationActions: [Deny]
+---
+# A conta do deploy (code-reviewer-deploy) só troca a imagem. Todo o resto do Deployment, do template, do pod e de
+# cada contêiner (comando, env, sondas, lifecycle, terminationMessage*, réplicas, estratégia, tempo de
+# encerramento...) e os metadados do próprio Deployment (rótulos, anotações, finalizers) têm de ficar
+# iguais. O subrecurso /scale fica fora desta regra: escalar depende só do RBAC da conta.
+# Gerado por gerar-vap.py (infra-k3s). Uma política nova leva alguns segundos para valer.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: code-reviewer-deploy-so-imagem
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: code-reviewer}
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [deployments]
+  matchConditions:
+    - name: conta-do-deploy
+      expression: "request.userInfo.username == 'system:serviceaccount:code-reviewer:code-reviewer-deploy'"
+  variables:
+    - {name: novo, expression: "object.spec.template.spec"}
+    - {name: velho, expression: "oldObject.spec.template.spec"}
+  validations:
+    - expression: >-
+        variables.novo.containers.size() == variables.velho.containers.size() &&
+        variables.novo.containers.all(c, variables.velho.containers.exists(o, o.name == c.name &&
+          (has(o.command) ? has(c.command) && o.command == c.command : !has(c.command)) &&
+          (has(o.args) ? has(c.args) && o.args == c.args : !has(c.args)) &&
+          (has(o.workingDir) ? has(c.workingDir) && o.workingDir == c.workingDir : !has(c.workingDir)) &&
+          (has(o.ports) ? has(c.ports) && o.ports == c.ports : !has(c.ports)) &&
+          (has(o.envFrom) ? has(c.envFrom) && o.envFrom == c.envFrom : !has(c.envFrom)) &&
+          (has(o.env) ? has(c.env) && o.env == c.env : !has(c.env)) &&
+          (has(o.resources) ? has(c.resources) && o.resources == c.resources : !has(c.resources)) &&
+          (has(o.resizePolicy) ? has(c.resizePolicy) && o.resizePolicy == c.resizePolicy : !has(c.resizePolicy)) &&
+          (has(o.restartPolicy) ? has(c.restartPolicy) && o.restartPolicy == c.restartPolicy : !has(c.restartPolicy)) &&
+          (has(o.volumeMounts) ? has(c.volumeMounts) && o.volumeMounts == c.volumeMounts : !has(c.volumeMounts)) &&
+          (has(o.volumeDevices) ? has(c.volumeDevices) && o.volumeDevices == c.volumeDevices : !has(c.volumeDevices)) &&
+          (has(o.livenessProbe) ? has(c.livenessProbe) && o.livenessProbe == c.livenessProbe : !has(c.livenessProbe)) &&
+          (has(o.readinessProbe) ? has(c.readinessProbe) && o.readinessProbe == c.readinessProbe : !has(c.readinessProbe)) &&
+          (has(o.startupProbe) ? has(c.startupProbe) && o.startupProbe == c.startupProbe : !has(c.startupProbe)) &&
+          (has(o.lifecycle) ? has(c.lifecycle) && o.lifecycle == c.lifecycle : !has(c.lifecycle)) &&
+          (has(o.terminationMessagePath) ? has(c.terminationMessagePath) && o.terminationMessagePath == c.terminationMessagePath : !has(c.terminationMessagePath)) &&
+          (has(o.terminationMessagePolicy) ? has(c.terminationMessagePolicy) && o.terminationMessagePolicy == c.terminationMessagePolicy : !has(c.terminationMessagePolicy)) &&
+          (has(o.imagePullPolicy) ? has(c.imagePullPolicy) && o.imagePullPolicy == c.imagePullPolicy : !has(c.imagePullPolicy)) &&
+          (has(o.securityContext) ? has(c.securityContext) && o.securityContext == c.securityContext : !has(c.securityContext)) &&
+          (has(o.stdin) ? has(c.stdin) && o.stdin == c.stdin : !has(c.stdin)) &&
+          (has(o.stdinOnce) ? has(c.stdinOnce) && o.stdinOnce == c.stdinOnce : !has(c.stdinOnce)) &&
+          (has(o.tty) ? has(c.tty) && o.tty == c.tty : !has(c.tty)) &&
+          (has(o.restartPolicyRules) ? has(c.restartPolicyRules) && o.restartPolicyRules == c.restartPolicyRules : !has(c.restartPolicyRules))))
+      message: "a conta do deploy só troca a imagem do code-reviewer"
+    - expression: >-
+        (has(variables.velho.volumes) ? has(variables.novo.volumes) && variables.velho.volumes == variables.novo.volumes : !has(variables.novo.volumes)) &&
+        (has(variables.velho.initContainers) ? has(variables.novo.initContainers) && variables.velho.initContainers == variables.novo.initContainers : !has(variables.novo.initContainers)) &&
+        (has(variables.velho.ephemeralContainers) ? has(variables.novo.ephemeralContainers) && variables.velho.ephemeralContainers == variables.novo.ephemeralContainers : !has(variables.novo.ephemeralContainers)) &&
+        (has(variables.velho.restartPolicy) ? has(variables.novo.restartPolicy) && variables.velho.restartPolicy == variables.novo.restartPolicy : !has(variables.novo.restartPolicy)) &&
+        (has(variables.velho.terminationGracePeriodSeconds) ? has(variables.novo.terminationGracePeriodSeconds) && variables.velho.terminationGracePeriodSeconds == variables.novo.terminationGracePeriodSeconds : !has(variables.novo.terminationGracePeriodSeconds)) &&
+        (has(variables.velho.activeDeadlineSeconds) ? has(variables.novo.activeDeadlineSeconds) && variables.velho.activeDeadlineSeconds == variables.novo.activeDeadlineSeconds : !has(variables.novo.activeDeadlineSeconds)) &&
+        (has(variables.velho.dnsPolicy) ? has(variables.novo.dnsPolicy) && variables.velho.dnsPolicy == variables.novo.dnsPolicy : !has(variables.novo.dnsPolicy)) &&
+        (has(variables.velho.nodeSelector) ? has(variables.novo.nodeSelector) && variables.velho.nodeSelector == variables.novo.nodeSelector : !has(variables.novo.nodeSelector)) &&
+        (has(variables.velho.serviceAccountName) ? has(variables.novo.serviceAccountName) && variables.velho.serviceAccountName == variables.novo.serviceAccountName : !has(variables.novo.serviceAccountName)) &&
+        (has(variables.velho.serviceAccount) ? has(variables.novo.serviceAccount) && variables.velho.serviceAccount == variables.novo.serviceAccount : !has(variables.novo.serviceAccount)) &&
+        (has(variables.velho.automountServiceAccountToken) ? has(variables.novo.automountServiceAccountToken) && variables.velho.automountServiceAccountToken == variables.novo.automountServiceAccountToken : !has(variables.novo.automountServiceAccountToken)) &&
+        (has(variables.velho.nodeName) ? has(variables.novo.nodeName) && variables.velho.nodeName == variables.novo.nodeName : !has(variables.novo.nodeName)) &&
+        (has(variables.velho.hostNetwork) ? has(variables.novo.hostNetwork) && variables.velho.hostNetwork == variables.novo.hostNetwork : !has(variables.novo.hostNetwork)) &&
+        (has(variables.velho.hostPID) ? has(variables.novo.hostPID) && variables.velho.hostPID == variables.novo.hostPID : !has(variables.novo.hostPID)) &&
+        (has(variables.velho.hostIPC) ? has(variables.novo.hostIPC) && variables.velho.hostIPC == variables.novo.hostIPC : !has(variables.novo.hostIPC)) &&
+        (has(variables.velho.shareProcessNamespace) ? has(variables.novo.shareProcessNamespace) && variables.velho.shareProcessNamespace == variables.novo.shareProcessNamespace : !has(variables.novo.shareProcessNamespace)) &&
+        (has(variables.velho.securityContext) ? has(variables.novo.securityContext) && variables.velho.securityContext == variables.novo.securityContext : !has(variables.novo.securityContext)) &&
+        (has(variables.velho.imagePullSecrets) ? has(variables.novo.imagePullSecrets) && variables.velho.imagePullSecrets == variables.novo.imagePullSecrets : !has(variables.novo.imagePullSecrets)) &&
+        (has(variables.velho.hostname) ? has(variables.novo.hostname) && variables.velho.hostname == variables.novo.hostname : !has(variables.novo.hostname)) &&
+        (has(variables.velho.subdomain) ? has(variables.novo.subdomain) && variables.velho.subdomain == variables.novo.subdomain : !has(variables.novo.subdomain)) &&
+        (has(variables.velho.affinity) ? has(variables.novo.affinity) && variables.velho.affinity == variables.novo.affinity : !has(variables.novo.affinity)) &&
+        (has(variables.velho.schedulerName) ? has(variables.novo.schedulerName) && variables.velho.schedulerName == variables.novo.schedulerName : !has(variables.novo.schedulerName)) &&
+        (has(variables.velho.tolerations) ? has(variables.novo.tolerations) && variables.velho.tolerations == variables.novo.tolerations : !has(variables.novo.tolerations)) &&
+        (has(variables.velho.hostAliases) ? has(variables.novo.hostAliases) && variables.velho.hostAliases == variables.novo.hostAliases : !has(variables.novo.hostAliases)) &&
+        (has(variables.velho.priorityClassName) ? has(variables.novo.priorityClassName) && variables.velho.priorityClassName == variables.novo.priorityClassName : !has(variables.novo.priorityClassName)) &&
+        (has(variables.velho.priority) ? has(variables.novo.priority) && variables.velho.priority == variables.novo.priority : !has(variables.novo.priority)) &&
+        (has(variables.velho.dnsConfig) ? has(variables.novo.dnsConfig) && variables.velho.dnsConfig == variables.novo.dnsConfig : !has(variables.novo.dnsConfig)) &&
+        (has(variables.velho.readinessGates) ? has(variables.novo.readinessGates) && variables.velho.readinessGates == variables.novo.readinessGates : !has(variables.novo.readinessGates)) &&
+        (has(variables.velho.runtimeClassName) ? has(variables.novo.runtimeClassName) && variables.velho.runtimeClassName == variables.novo.runtimeClassName : !has(variables.novo.runtimeClassName)) &&
+        (has(variables.velho.enableServiceLinks) ? has(variables.novo.enableServiceLinks) && variables.velho.enableServiceLinks == variables.novo.enableServiceLinks : !has(variables.novo.enableServiceLinks)) &&
+        (has(variables.velho.preemptionPolicy) ? has(variables.novo.preemptionPolicy) && variables.velho.preemptionPolicy == variables.novo.preemptionPolicy : !has(variables.novo.preemptionPolicy)) &&
+        (has(variables.velho.overhead) ? has(variables.novo.overhead) && variables.velho.overhead == variables.novo.overhead : !has(variables.novo.overhead)) &&
+        (has(variables.velho.topologySpreadConstraints) ? has(variables.novo.topologySpreadConstraints) && variables.velho.topologySpreadConstraints == variables.novo.topologySpreadConstraints : !has(variables.novo.topologySpreadConstraints)) &&
+        (has(variables.velho.setHostnameAsFQDN) ? has(variables.novo.setHostnameAsFQDN) && variables.velho.setHostnameAsFQDN == variables.novo.setHostnameAsFQDN : !has(variables.novo.setHostnameAsFQDN)) &&
+        (has(variables.velho.os) ? has(variables.novo.os) && variables.velho.os == variables.novo.os : !has(variables.novo.os)) &&
+        (has(variables.velho.hostUsers) ? has(variables.novo.hostUsers) && variables.velho.hostUsers == variables.novo.hostUsers : !has(variables.novo.hostUsers)) &&
+        (has(variables.velho.schedulingGates) ? has(variables.novo.schedulingGates) && variables.velho.schedulingGates == variables.novo.schedulingGates : !has(variables.novo.schedulingGates)) &&
+        (has(variables.velho.resourceClaims) ? has(variables.novo.resourceClaims) && variables.velho.resourceClaims == variables.novo.resourceClaims : !has(variables.novo.resourceClaims)) &&
+        (has(variables.velho.resources) ? has(variables.novo.resources) && variables.velho.resources == variables.novo.resources : !has(variables.novo.resources))
+      message: "a conta do deploy não muda o pod, só a imagem"
+    - expression: >-
+        (has(oldObject.spec.replicas) ? has(object.spec.replicas) && oldObject.spec.replicas == object.spec.replicas : !has(object.spec.replicas)) &&
+        (has(oldObject.spec.selector) ? has(object.spec.selector) && oldObject.spec.selector == object.spec.selector : !has(object.spec.selector)) &&
+        (has(oldObject.spec.strategy) ? has(object.spec.strategy) && oldObject.spec.strategy == object.spec.strategy : !has(object.spec.strategy)) &&
+        (has(oldObject.spec.minReadySeconds) ? has(object.spec.minReadySeconds) && oldObject.spec.minReadySeconds == object.spec.minReadySeconds : !has(object.spec.minReadySeconds)) &&
+        (has(oldObject.spec.revisionHistoryLimit) ? has(object.spec.revisionHistoryLimit) && oldObject.spec.revisionHistoryLimit == object.spec.revisionHistoryLimit : !has(object.spec.revisionHistoryLimit)) &&
+        (has(oldObject.spec.paused) ? has(object.spec.paused) && oldObject.spec.paused == object.spec.paused : !has(object.spec.paused)) &&
+        (has(oldObject.spec.progressDeadlineSeconds) ? has(object.spec.progressDeadlineSeconds) && oldObject.spec.progressDeadlineSeconds == object.spec.progressDeadlineSeconds : !has(object.spec.progressDeadlineSeconds)) &&
+        object.spec.template.metadata == oldObject.spec.template.metadata
+      message: "a conta do deploy não muda réplicas, estratégia nem o resto do Deployment"
+    - expression: >-
+        (has(oldObject.metadata.labels) ? has(object.metadata.labels) && oldObject.metadata.labels == object.metadata.labels : !has(object.metadata.labels)) &&
+        (has(oldObject.metadata.annotations) ? has(object.metadata.annotations) && oldObject.metadata.annotations == object.metadata.annotations : !has(object.metadata.annotations)) &&
+        (has(oldObject.metadata.finalizers) ? has(object.metadata.finalizers) && oldObject.metadata.finalizers == object.metadata.finalizers : !has(object.metadata.finalizers)) &&
+        (has(oldObject.metadata.ownerReferences) ? has(object.metadata.ownerReferences) && oldObject.metadata.ownerReferences == object.metadata.ownerReferences : !has(object.metadata.ownerReferences))
+      message: "a conta do deploy não muda rótulos, anotações nem finalizers do Deployment"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: code-reviewer-deploy-so-imagem
+spec:
+  policyName: code-reviewer-deploy-so-imagem
+  validationActions: [Deny]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -24,35 +198,42 @@ metadata:
   labels: {app: code-reviewer}
 spec:
   replicas: 1
-  strategy: {type: Recreate} # SQLite e a porta 8080 do nó: nunca dois ao mesmo tempo
+  # Um pod por vez: a renovação do OAuth da conta Claude troca o refresh token, e dois pods
+  # renovando juntos invalidariam o do outro. O pod antigo drena as revisões antes de sair.
+  strategy: {type: Recreate}
   selector:
     matchLabels: {app: code-reviewer}
   template:
     metadata:
       labels: {app: code-reviewer}
     spec:
+      # Qualquer nó amd64 (a imagem é só amd64); os nós arm64 não têm taint e ganhariam o pod.
       nodeSelector:
-        kubernetes.io/hostname: code-reviewer
+        kubernetes.io/arch: amd64
       tolerations:
         - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
+      imagePullSecrets:
+        - name: ghcr-code-reviewer
       automountServiceAccountToken: false
       enableServiceLinks: false
-      # o app espera até 30 s as revisões em andamento ao desligar; 90 s como o systemd dava
+      # o app espera até 30 s as revisões em andamento ao desligar
       terminationGracePeriodSeconds: 90
       securityContext:
-        runAsUser: 107 # usuário "code-reviewer" da VM, dono de .env, clients.json e data/
-        runAsGroup: 107
+        runAsUser: 10001 # usuário code-reviewer da imagem
+        runAsGroup: 10001
         runAsNonRoot: true
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: code-reviewer
-          # Ubuntu 24.04 + git + ca-certificates, fixada por digest: uma tag trocada no Docker Hub
-          # não recebe os segredos do app. Atualize o digest de propósito.
-          image: docker.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
-          workingDir: /opt/code-reviewer # DATABASE_PATH e CLIENTS_CONFIG_PATH são relativos
-          command: ["/opt/code-reviewer/code-reviewer"]
+          image: ghcr.io/paulofh/code-reviewer:main # o deploy fixa o digest do commit
           envFrom:
             - secretRef: {name: code-reviewer-env}
+          env:
+            # sobrepõem o Secret: os checkouts da revisão agêntica ficam no emptyDir abaixo
+            - {name: WORKSPACE_DIR, value: /workspaces}
+            - {name: APP_PORT, value: "8080"}
+            # abaixo do limite de memória: o coletor do Go não conhece o teto do contêiner
+            - {name: GOMEMLIMIT, value: 200MiB}
           ports:
             - {name: http, containerPort: 8080}
           readinessProbe:
@@ -70,13 +251,14 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           volumeMounts:
-            - {name: app, mountPath: /opt/code-reviewer}
             - {name: tmp, mountPath: /tmp}
+            - {name: workspaces, mountPath: /workspaces}
       volumes:
-        - name: app
-          hostPath: {path: /opt/code-reviewer, type: Directory}
         - name: tmp
           emptyDir: {sizeLimit: 64Mi}
+        # checkouts efêmeros da revisão agêntica: somem com o pod, nada fica no disco do nó
+        - name: workspaces
+          emptyDir: {sizeLimit: 2Gi}
 ---
 apiVersion: v1
 kind: Service
@@ -84,12 +266,14 @@ metadata:
   name: code-reviewer
   namespace: code-reviewer
 spec:
-  clusterIP: 10.43.100.60 # fixo: HEALTH_URL do deploy
+  clusterIP: 10.43.100.60
   selector: {app: code-reviewer}
   ports:
     - {name: http, port: 8080, targetPort: http}
 ---
-# Só a entrada do cluster e o próprio nó (sondas do kubelet e o health check do deploy, 10.42.1.1).
+# Só a entrada do cluster e as sondas do kubelet. A sonda sai do gateway da rede de pods do nó onde
+# o pod está (10.42.<n>.1), então entram os quatro nós amd64: code-reviewer (10.42.1), git (10.42.2),
+# conta2-micro-1 (10.42.8) e conta2-micro-2 (10.42.10). Nó amd64 novo? Acrescente o gateway dele.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -103,11 +287,15 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: entrada}}
           podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
         - ipBlock: {cidr: 10.42.1.1/32}
+        - ipBlock: {cidr: 10.42.2.1/32}
+        - ipBlock: {cidr: 10.42.8.1/32}
+        - ipBlock: {cidr: 10.42.10.1/32}
       ports:
         - {port: 8080, protocol: TCP}
 ---
-# Conta do deploy (deploy/code-reviewer-deploy.sh): só zera e volta a réplica, para subir o binário novo
-# depois que o processo antigo terminou (nunca dois no mesmo SQLite). Não apaga pods nem lê Secrets.
+# Conta do deploy (deploy/code-reviewer-deploy.sh): troca a imagem e acompanha o rollout. O RBAC deixa
+# alterar o Deployment inteiro; a política code-reviewer-deploy-so-imagem recusa o que não for a imagem,
+# e a code-reviewer-imagem-propria só aceita a imagem do code-reviewer. Não lê Secrets nem logs.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -121,15 +309,15 @@ metadata:
   namespace: code-reviewer
 rules:
   - apiGroups: [apps]
-    resources: [deployments/scale]
-    resourceNames: [code-reviewer]
-    verbs: [get, patch, update]
-  - apiGroups: [apps]
     resources: [deployments]
     resourceNames: [code-reviewer]
-    verbs: [get]
+    verbs: [get, patch]
+  # rollout status acompanha por watch; só leitura e só neste namespace
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
   - apiGroups: [""]
-    resources: [pods]
+    resources: [pods] # sem pods/log: os logs podem ter dados dos MRs
     verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -144,6 +332,7 @@ roleRef:
   kind: Role
   name: code-reviewer-deploy
 ---
+# token de longa duração para o kubeconfig do deploy (~cr-deploy/.kube/code-reviewer-deploy.yaml)
 apiVersion: v1
 kind: Secret
 metadata:
