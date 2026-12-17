@@ -89,9 +89,16 @@ AI_CONFIG_ENC_KEY="$(sudo k3s kubectl -n code-reviewer get secret code-reviewer-
 ```
 
 **Rollback para o SQLite:** o banco antigo ficou intacto em `/opt/code-reviewer/data/reviewer.db`, na VM `code-reviewer`, com o binário antigo ao lado.
-1. Reaplique o manifest do commit `4309686` (`git show 4309686:deploy/k8s/code-reviewer.yaml`), que roda o binário de `/opt/code-reviewer` com `hostPath`. Antes, troque o `enforce: restricted` do namespace por `warn`.
+1. Apague a política que só aceita a imagem do GHCR, ou ela recusa o Deployment antigo (conferido com `--dry-run=server`):
+   ```bash
+   sudo k3s kubectl delete validatingadmissionpolicybinding code-reviewer-imagem-propria
+   sudo k3s kubectl delete validatingadmissionpolicy code-reviewer-imagem-propria
+   ```
+   Depois reaplique o manifest do commit `4309686` (`git show 4309686:deploy/k8s/code-reviewer.yaml`), que roda o binário de `/opt/code-reviewer` com `hostPath`. Ele volta o namespace de `enforce: restricted` para só `warn`.
 2. Devolva ao Secret o `DATABASE_PATH` (`./data/reviewer.db`) e o `CLIENTS_CONFIG_PATH` (`./clients.json`).
-3. Volte o script de deploy antigo (`git show 4309686:deploy/code-reviewer-deploy.sh`).
+3. Volte o script de deploy antigo, guardado na VM: `sudo install -m 755 /usr/local/bin/code-reviewer-deploy.bak-binario /usr/local/bin/code-reviewer-deploy`.
+
+**Quando apagar o SQLite antigo:** ele guarda dados que o expurgo de 12 meses não alcança mais. Depois de 30 dias estável no Postgres (até 2027-01-16), apague `/opt/code-reviewer/data/reviewer.db` e o binário antigo da VM, e tire esta seção de rollback.
 
 O que foi gravado no Postgres depois da virada não volta para o SQLite.
 
@@ -532,6 +539,8 @@ Limites:
 
 - **Código aprovado:** ao aprovar um deploy, a imagem roda com o `DATABASE_URL` e a `AI_CONFIG_ENC_KEY`. A barreira é a sua aprovação. Depois de um deploy malicioso, `git revert` não basta: troque os segredos e a senha do banco.
 - **Token do SDK:** continua como segredo do CI, ao alcance do código do commit nos jobs de teste e de imagem.
+- **`GHCR_TOKEN`:** um token clássico com `write:packages` vale para todos os pacotes da conta, não só este. Quem o obtiver pode sobrescrever as imagens do pad e do kompraki também. Um token de escopo fino por pacote resolveria, mas o GHCR ainda não aceita token fino para push.
+- **Validade dos tokens:** o `GHCR_TOKEN` e o de leitura do cluster (Secret `ghcr-code-reviewer`) expiram na data escolhida ao criá-los, e a expiração não avisa. Sem o `GHCR_TOKEN`, o job da imagem falha. Sem o de leitura, o pod só não sobe quando cai num nó que ainda não tem a imagem em cache. Anote as datas e troque os dois antes delas, com os comandos da seção acima.
 - **Chave de deploy:** quem a obtiver só consegue pôr no ar uma imagem `ghcr.io/paulofh/code-reviewer` já publicada (do `main` ou de um PR com o rótulo `publicar-imagem`), e só informando o último commit do `main`. Ela só existe no ambiente `production`.
 
 ---
