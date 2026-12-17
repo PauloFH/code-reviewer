@@ -13,13 +13,20 @@ fail() { echo "FALHOU: $1" >&2; exit 1; }
 log="$tmp/calls.log"
 mkdir "$tmp/bin" "$tmp/state"
 # kubectl falso: guarda a imagem do Deployment em $tmp/imagem; o rollout falha se $tmp/rollout existir.
+# Escreve na saída como o de verdade, para a queda da conexão SSH ser sentida. Com $tmp/avanca, o main
+# ganha um commit no meio do deploy (logo depois de lida a imagem atual).
 cat > "$tmp/bin/kubectl" <<EOF
 #!/bin/sh
 echo "kubectl args=\$*" >> "$log"
 case "\$*" in
-  *" get deploy code-reviewer "*) cat "$tmp/imagem" ;;
+  *" get deploy code-reviewer "*)
+    cat "$tmp/imagem"
+    if [ -e "$tmp/avanca" ]; then
+      rm -f "$tmp/avanca"
+      git -C "$tmp/dev" commit -q --allow-empty -m outro && git -C "$tmp/dev" push -q origin main
+    fi ;;
   *" set image deploy/code-reviewer code-reviewer="*) for a; do :; done; echo "\${a#code-reviewer=}" > "$tmp/imagem" ;;
-  *" rollout status "*) [ ! -e "$tmp/rollout" ] ;;
+  *" rollout status "*) echo 'deployment "code-reviewer" successfully rolled out'; [ ! -e "$tmp/rollout" ] ;;
 esac
 EOF
 printf '#!/bin/sh\necho "curl args=$*" >> "%s"\nexit "$(cat "%s/health" 2>/dev/null || echo 0)"\n' "$log" "$tmp" > "$tmp/bin/curl"
@@ -63,7 +70,7 @@ run "$sha $v2" || fail "deploy válido falhou"
 grep -q "^kubectl args=--kubeconfig .* -n code-reviewer set image deploy/code-reviewer code-reviewer=$repo@$v2$" "$log" || fail "set image ausente"
 [ "$(grep -o 'set image\|rollout status' "$log" | tr '\n' ' ')" = 'set image rollout status ' ] || fail "rollout fora de ordem"
 tail -n1 "$log" | grep -q '^curl .*/healthz' || fail "health check não foi o último passo"
-grep -q "$sha $repo@$v2" "$tmp/state/versao-ativa" || fail "versão ativa não registrada"
+[ "$(cat "$tmp/state/versao-ativa")" = "$sha $repo@$v2" ] || fail "versão ativa registrada errado"
 
 # Mesma imagem de novo (re-run): não reinicia o pod.
 : > "$log"
@@ -89,11 +96,22 @@ if run "$sha3 $v3"; then fail "deploy passou com o rollout falhando"; fi
 [ "$(imagem)" = "$repo@$v2" ] || fail "rollout falho não voltou à imagem anterior"
 rm -f "$tmp/rollout"
 
-# Conexão SSH caindo durante a verificação de uma imagem ruim: o rollback ainda precisa acontecer.
+# Conexão SSH caindo durante o deploy de uma imagem ruim: o pipe fecha depois da primeira linha, as
+# escritas seguintes falham, e o rollback ainda precisa acontecer até o fim.
 printf '7' > "$tmp/health"
 : > "$log"
 SSH_ORIGINAL_COMMAND="$sha3 $v3" STATE_DIR="$tmp/state" REPO_URL="$tmp/remote.git" PATH="$tmp/bin:$PATH" \
-  bash "$script" 2>&1 | true || true
+  bash "$script" 2>&1 | head -n 1 > /dev/null || true # o código de saída é o do rollback; o que vale é o estado abaixo
+sleep 1 # o script segue sozinho depois que o leitor sai
 [ "$(imagem)" = "$repo@$v2" ] || fail "conexão perdida impediu a volta à imagem anterior"
+[ "$(grep -c 'set image' "$log")" = 2 ] || fail "conexão perdida interrompeu o rollback"
+rm -f "$tmp/health"
+
+# O main anda enquanto o deploy lê a imagem atual: a imagem antiga não entra.
+: > "$log"
+touch "$tmp/avanca"
+run "$sha3 $v3" || fail "deploy superado no meio deveria sair sem erro"
+! grep -q 'set image' "$log" || fail "deploy superado no meio trocou a imagem"
+[ "$(imagem)" = "$repo@$v2" ] || fail "deploy superado no meio mudou a produção"
 
 echo "deploy_test: ok"

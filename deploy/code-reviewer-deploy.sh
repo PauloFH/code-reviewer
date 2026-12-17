@@ -47,6 +47,12 @@ if [ "$anterior" = "$image" ]; then
   exit 0
 fi
 
+# Confere de novo logo antes de trocar: o main pode ter andado enquanto lia a imagem atual.
+if [ "$(git ls-remote "$REPO_URL" refs/heads/main | cut -f1)" != "$commit" ]; then
+  echo "ignorado: $commit foi superado durante o deploy"
+  exit 0
+fi
+
 # A partir daqui, nenhuma falha pode encerrar o script antes do rollback.
 set +e
 # Recreate: o pod antigo sai (drena as revisões por até 90 s) antes do novo subir.

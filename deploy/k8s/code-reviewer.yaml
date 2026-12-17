@@ -3,7 +3,8 @@
 # nó amd64 (as Micro, com a toleration do taint tamanho=micro).
 #   sudo k3s kubectl apply -f deploy/k8s/code-reviewer.yaml
 # O deploy (deploy/code-reviewer-deploy.sh) só troca a imagem: ele não reaplica este arquivo, e
-# reaplicá-lo volta a imagem para a tag main (a do último merge).
+# reaplicá-lo volta a imagem para o digest daqui. Depois de reaplicar, refaça o último deploy (re-run
+# do job) ou rode set image com o digest de ~cr-deploy/.code-reviewer-deploy/versao-ativa.
 #
 # Fora deste arquivo, criados na VPS (docs/deployment.md):
 #   - Secret code-reviewer-env: as variáveis do app, com DATABASE_URL e AI_CONFIG_ENC_KEY;
@@ -45,13 +46,14 @@ spec:
   variables:
     - name: spec
       expression: "object.kind == 'Pod' ? object.spec : object.spec.template.spec"
+    # só por digest: uma tag pode mudar depois de aprovada, um digest não
     - name: propria
-      expression: "['ghcr.io/paulofh/code-reviewer:', 'ghcr.io/paulofh/code-reviewer@sha256:']"
+      expression: "['ghcr.io/paulofh/code-reviewer@sha256:']"
   validations:
     - expression: >-
         variables.spec.containers.all(c, variables.propria.exists(p, c.image.startsWith(p))) &&
         (!has(variables.spec.initContainers) || variables.spec.initContainers.all(c, variables.propria.exists(p, c.image.startsWith(p))))
-      message: "no namespace code-reviewer só roda imagem ghcr.io/paulofh/code-reviewer"
+      message: "no namespace code-reviewer só roda imagem ghcr.io/paulofh/code-reviewer@sha256:<digest>"
     - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, has(v.emptyDir))"
       message: "no namespace code-reviewer só há volumes emptyDir"
     - expression: >-
@@ -221,11 +223,12 @@ spec:
       securityContext:
         runAsUser: 10001 # usuário code-reviewer da imagem
         runAsGroup: 10001
+        fsGroup: 10001 # os emptyDir (/tmp e /workspaces) ficam graváveis pelo app
         runAsNonRoot: true
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: code-reviewer
-          image: ghcr.io/paulofh/code-reviewer:main # o deploy fixa o digest do commit
+          image: ghcr.io/paulofh/code-reviewer@sha256:0000000000000000000000000000000000000000000000000000000000000000 # trocado pela imagem da virada
           envFrom:
             - secretRef: {name: code-reviewer-env}
           env:

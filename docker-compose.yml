@@ -26,6 +26,9 @@ services:
   # Banco local. Em produção é o banco/pg do cluster (DATABASE_URL no Secret).
   postgres:
     image: postgres:18
+    # só no localhost: o `go run ./cmd/server` do host usa a DATABASE_URL do .env.example
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: code-reviewer
       POSTGRES_PASSWORD: code-reviewer
