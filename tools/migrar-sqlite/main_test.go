@@ -193,11 +193,13 @@ func TestMigrarRecusaDestinoComDados(t *testing.T) {
 
 func TestMigrarRecusaOrigemQueNaoConhece(t *testing.T) {
 	for nome, extra := range map[string]string{
-		"texto puro":     `INSERT INTO clients(name,platform,base_url,token,webhook_secret,username,created_at,updated_at) VALUES('velho','github','u','ghp-puro','s','bot',datetime('now'),datetime('now'))`,
-		"coluna nova":    `ALTER TABLE users ADD COLUMN email TEXT`,
-		"tabela nova":    `CREATE TABLE notas (id INTEGER PRIMARY KEY)`,
-		"versão nova":    `INSERT INTO schema_migrations(version, applied_at) VALUES (11, datetime('now'))`,
-		"booleano torto": `UPDATE review_profiles SET agentic = 2 WHERE id = 5`,
+		"texto puro":        `INSERT INTO clients(name,platform,base_url,token,webhook_secret,username,created_at,updated_at) VALUES('velho','github','u','ghp-puro','s','bot',datetime('now'),datetime('now'))`,
+		"coluna nova":       `ALTER TABLE users ADD COLUMN email TEXT`,
+		"tabela nova":       `CREATE TABLE notas (id INTEGER PRIMARY KEY)`,
+		"versão nova":       `INSERT INTO schema_migrations(version, applied_at) VALUES (11, datetime('now'))`,
+		"booleano torto":    `UPDATE review_profiles SET agentic = 2 WHERE id = 5`,
+		"fração em inteiro": `UPDATE review_events SET duration_ms = 1.5 WHERE id = 100`,
+		"data numérica":     `UPDATE users SET created_at = 1700000000 WHERE id = 3`,
 	} {
 		t.Run(nome, func(t *testing.T) {
 			destino := urlDeTeste(t)
@@ -218,5 +220,40 @@ func TestMigrarRecusaChaveErrada(t *testing.T) {
 	// Nada foi copiado: a cópia com a chave certa ainda encontra o destino vazio.
 	if err := migrar(context.Background(), origem, destino, chaveTeste, io.Discard); err != nil {
 		t.Fatalf("depois da chave errada: %v", err)
+	}
+}
+
+// Um destino só com contagens "de banco novo" ainda pode ter dado de alguém: um prompt padrão
+// editado, ou uma tabela que o TRUNCATE ... CASCADE levaria junto.
+func TestMigrarRecusaDestinoComPadraoEditadoOuTabelaEstranha(t *testing.T) {
+	for nome, mexer := range map[string]func(*storage.Repository, string) error{
+		"prompt editado": func(repo *storage.Repository, _ string) error {
+			_, err := repo.Prompts().Update(1, domain.Prompt{Name: "Prompt Padrão", SystemPrompt: "meu"})
+			return err
+		},
+		"tabela estranha": func(_ *storage.Repository, destino string) error {
+			db, err := sql.Open("pgx", destino)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			_, err = db.Exec(`CREATE TABLE notas (prompt_id BIGINT REFERENCES prompts(id))`)
+			return err
+		},
+	} {
+		t.Run(nome, func(t *testing.T) {
+			destino := urlDeTeste(t)
+			repo, err := storage.Open(destino, chaveTeste)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mexer(repo, destino); err != nil {
+				t.Fatal(err)
+			}
+			_ = repo.Close()
+			if err := migrar(context.Background(), sqliteDeProducao(t), destino, chaveTeste, io.Discard); err == nil {
+				t.Fatal("migrar apagou dados que já estavam no destino")
+			}
+		})
 	}
 }

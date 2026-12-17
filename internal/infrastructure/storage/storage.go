@@ -36,6 +36,10 @@ func Open(databaseURL, encKey string) (*Repository, error) {
 	// The cluster runs in America/Sao_Paulo: pin the session to UTC so date() and
 	// friends see the same day the code computes, and scan timestamps as UTC.
 	cfg.RuntimeParams["timezone"] = "UTC"
+	// Nenhuma consulta presa segura uma conexão do pool para sempre (a URL pode trocar o valor).
+	if _, ok := cfg.RuntimeParams["statement_timeout"]; !ok {
+		cfg.RuntimeParams["statement_timeout"] = "60s"
+	}
 	db := stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(scanTimestampsInUTC))
 	db.SetMaxOpenConns(maxOpenConns)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -76,14 +80,17 @@ func (r *Repository) open(encKey string) error {
 }
 
 // verifyKey decrypts one stored secret, if any, so a wrong or missing key
-// fails the boot instead of every later read.
+// fails the boot instead of every later read. Every encrypted column counts:
+// a database holding only a webhook secret must fail as well.
 func (r *Repository) verifyKey() error {
 	var sample string
 	err := r.db.QueryRow(`
 		SELECT v FROM (
 			SELECT api_key_enc AS v FROM ai_configs WHERE api_key_enc <> ''
 			UNION ALL SELECT oauth_access_enc FROM ai_configs WHERE oauth_access_enc <> ''
+			UNION ALL SELECT oauth_refresh_enc FROM ai_configs WHERE oauth_refresh_enc <> ''
 			UNION ALL SELECT token FROM clients WHERE token <> ''
+			UNION ALL SELECT webhook_secret FROM clients WHERE webhook_secret <> ''
 		) s LIMIT 1`).Scan(&sample)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil

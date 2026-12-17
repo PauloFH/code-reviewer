@@ -100,8 +100,8 @@ CREATE TABLE ai_configs (
     oauth_expires_at  TIMESTAMPTZ,
     price_in          DOUBLE PRECISION NOT NULL DEFAULT 0,
     price_out         DOUBLE PRECISION NOT NULL DEFAULT 0,
-    timeout_seconds   INTEGER          NOT NULL DEFAULT 120,
-    max_tokens        INTEGER          NOT NULL DEFAULT 0,
+    timeout_seconds   BIGINT           NOT NULL DEFAULT 120,
+    max_tokens        BIGINT           NOT NULL DEFAULT 0,
     created_at        TIMESTAMPTZ      NOT NULL,
     updated_at        TIMESTAMPTZ      NOT NULL
 );
@@ -122,7 +122,7 @@ CREATE TABLE review_profiles (
     include_related BOOLEAN     NOT NULL DEFAULT false,
     agentic         BOOLEAN     NOT NULL DEFAULT false,
     execution       BOOLEAN     NOT NULL DEFAULT false,
-    max_iterations  INTEGER     NOT NULL DEFAULT 0,
+    max_iterations  BIGINT      NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ NOT NULL,
     updated_at      TIMESTAMPTZ NOT NULL
 );

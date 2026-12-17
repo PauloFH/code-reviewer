@@ -154,7 +154,11 @@ func seedSuperUser(repo *storage.Repository, d config.DashboardConfig, log *slog
 	if err != nil {
 		return err
 	}
-	if _, err := repo.CreateUser(domain.User{Username: d.User, Password: hash, Role: domain.RoleSuper}); err != nil {
+	_, err = repo.CreateUser(domain.User{Username: d.User, Password: hash, Role: domain.RoleSuper})
+	if errors.Is(err, domain.ErrConflict) {
+		return nil // outra instância criou o mesmo usuário ao mesmo tempo
+	}
+	if err != nil {
 		return err
 	}
 	log.Info("seeded super user", slog.String("username", d.User))
