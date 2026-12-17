@@ -76,7 +76,7 @@ O SQLite tinha `secure_delete`, `VACUUM` e `wal_checkpoint`: um dado apagado sum
 - **Segredos:** chegam ao banco já cifrados (AES-256-GCM, `AI_CONFIG_ENC_KEY`), então o WAL e os backups também só guardam a versão cifrada.
   - O `migrar-sqlite` recusa linhas de client em texto puro: elas iriam para o WAL e para os backups.
 
-### Migração do SQLite (feita em 2026-12-16)
+### Migração do SQLite (feita em 2026-12-17)
 
 O comando [`tools/migrar-sqlite`](../tools/migrar-sqlite/main.go), num módulo Go à parte, copia o `reviewer.db` (esquema na versão 10) para um banco vazio, com os mesmos ids e os segredos ainda cifrados. Depois relê as duas pontas e decifra cada segredo com a chave:
 
@@ -94,6 +94,13 @@ AI_CONFIG_ENC_KEY="$(sudo k3s kubectl -n code-reviewer get secret code-reviewer-
 3. Volte o script de deploy antigo (`git show 4309686:deploy/code-reviewer-deploy.sh`).
 
 O que foi gravado no Postgres depois da virada não volta para o SQLite.
+
+**Como foi a virada (2026-12-17, cerca de 50 s fora do ar, das 12:14:27 às 12:15:18 UTC):**
+1. Réplica zerada; o SQLite fechou limpo, sem WAL.
+2. Cópia com `sqlite3 .backup` e `integrity_check` na VM `code-reviewer`, levada direto para a `vpsarm`.
+3. `migrar-sqlite` para o `banco/pg`: 18.105 eventos, 1.743 claims, 4 clients, 5 usuários e 2 configs de IA, conferidos linha a linha.
+4. `DATABASE_PATH` e `CLIENTS_CONFIG_PATH` saíram do Secret, e o manifest novo foi aplicado.
+5. `reviewer` e `mergeye` responderam 200. O pod foi apagado com o nó isolado (`cordon`) e subiu em outro nó amd64.
 
 ---
 
