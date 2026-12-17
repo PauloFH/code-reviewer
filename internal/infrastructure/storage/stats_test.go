@@ -7,7 +7,7 @@ import (
 	"github.com/paulofh/code-reviewer/internal/domain"
 )
 
-func saveEvents(t *testing.T, repo *SQLiteRepository, events ...domain.ReviewEvent) {
+func saveEvents(t *testing.T, repo *Repository, events ...domain.ReviewEvent) {
 	t.Helper()
 	for _, e := range events {
 		if e.Status == "" {

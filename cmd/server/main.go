@@ -37,12 +37,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	repo, err := storage.Open(cfg.Database.Path, cfg.AIConfigEncKey, log)
+	repo, err := storage.Open(cfg.Database.URL, cfg.AIConfigEncKey)
 	if errors.Is(err, storage.ErrNoEncryptionKey) {
 		fail("opening database — set AI_CONFIG_ENC_KEY", err)
 	}
 	if err != nil {
-		fail("opening database — is AI_CONFIG_ENC_KEY correct?", err)
+		fail("opening database — are DATABASE_URL and AI_CONFIG_ENC_KEY correct?", err)
 	}
 	defer repo.Close()
 
@@ -145,7 +145,7 @@ func main() {
 	server.Shutdown(ctx)
 }
 
-func seedSuperUser(repo *storage.SQLiteRepository, d config.DashboardConfig, log *slog.Logger) error {
+func seedSuperUser(repo *storage.Repository, d config.DashboardConfig, log *slog.Logger) error {
 	n, err := repo.CountUsers()
 	if err != nil || n > 0 {
 		return err
@@ -154,7 +154,11 @@ func seedSuperUser(repo *storage.SQLiteRepository, d config.DashboardConfig, log
 	if err != nil {
 		return err
 	}
-	if _, err := repo.CreateUser(domain.User{Username: d.User, Password: hash, Role: domain.RoleSuper}); err != nil {
+	_, err = repo.CreateUser(domain.User{Username: d.User, Password: hash, Role: domain.RoleSuper})
+	if errors.Is(err, domain.ErrConflict) {
+		return nil // outra instância criou o mesmo usuário ao mesmo tempo
+	}
+	if err != nil {
 		return err
 	}
 	log.Info("seeded super user", slog.String("username", d.User))
@@ -163,7 +167,7 @@ func seedSuperUser(repo *storage.SQLiteRepository, d config.DashboardConfig, log
 
 // loadClients seeds the database from clients.json on first boot and builds
 // the live registry from the stored clients.
-func loadClients(repo *storage.SQLiteRepository, factory platform.Factory, seedPath string, log *slog.Logger) (*platform.Registry, error) {
+func loadClients(repo *storage.Repository, factory platform.Factory, seedPath string, log *slog.Logger) (*platform.Registry, error) {
 	count, err := repo.CountClients()
 	if err != nil {
 		return nil, err
@@ -205,7 +209,7 @@ func loadClients(repo *storage.SQLiteRepository, factory platform.Factory, seedP
 }
 
 // purgeOldEvents enforces the 12-month retention promised by the privacy policy.
-func purgeOldEvents(repo *storage.SQLiteRepository, log *slog.Logger) {
+func purgeOldEvents(repo *storage.Repository, log *slog.Logger) {
 	for {
 		if n, err := repo.PurgeEventsBefore(time.Now().AddDate(-1, 0, 0)); err != nil {
 			log.Error("review events purge failed", slog.String("error", err.Error()))
