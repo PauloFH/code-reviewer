@@ -228,7 +228,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: code-reviewer
-          image: ghcr.io/paulofh/code-reviewer@sha256:0000000000000000000000000000000000000000000000000000000000000000 # trocado pela imagem da virada
+          image: ghcr.io/paulofh/code-reviewer@sha256:59c8b732318c61d841faba402978157ae2398b142eaf158671d0a496b864a23f # imagem da virada (2026-12-17); o deploy troca a cada merge
           envFrom:
             - secretRef: {name: code-reviewer-env}
           env:
