@@ -74,8 +74,13 @@ func TestConcurrentWritesKeepASuper(t *testing.T) {
 // The cluster's Postgres runs in America/Sao_Paulo; days and timestamps must
 // still be UTC, as they were with SQLite.
 func TestDailyCostsUseTheUTCDay(t *testing.T) {
-	// The URL asks for the cluster's timezone; Open must still pin the session to UTC.
-	repo := newTestRepoAt(t, newTestSchemaURL(t)+"&timezone=America%2FSao_Paulo")
+	repo := newTestRepo(t)
+	// One connection in São Paulo time: grouping by the session's date would
+	// put the event on the previous day, so only an explicit UTC day passes.
+	repo.db.SetMaxOpenConns(1)
+	if _, err := repo.db.Exec(`SET timezone = 'America/Sao_Paulo'`); err != nil {
+		t.Fatal(err)
+	}
 	y := time.Now().UTC().AddDate(0, 0, -1)
 	// 00:30 UTC is still the previous day in São Paulo.
 	at := time.Date(y.Year(), y.Month(), y.Day(), 0, 30, 0, 0, time.UTC)

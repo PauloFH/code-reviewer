@@ -4,9 +4,10 @@
 //
 //	DATABASE_URL=postgres://... AI_CONFIG_ENC_KEY=... migrar-sqlite /caminho/reviewer.db
 //
-// O destino precisa estar vazio, só com os padrões que o esquema cria. A cópia roda numa
-// transação só. Depois o comando relê as duas pontas e compara linha a linha, e abre o
-// repositório com a chave, decifrando cada segredo. Ele nunca imprime valores das linhas.
+// O destino precisa estar vazio, só com os padrões intactos que o esquema cria. A origem é lida
+// num retrato único; no destino, travado, a cópia e a comparação linha a linha rodam numa
+// transação só, então uma falha não deixa nada para trás e o comando pode rodar de novo. Por fim
+// ele abre o repositório com a chave, decifrando cada segredo. Nunca imprime valores das linhas.
 //
 // Fica num módulo à parte para o serviço não depender do SQLite.
 package main
@@ -59,10 +60,16 @@ func migrar(ctx context.Context, caminho, databaseURL, chave string, saida io.Wr
 		return err
 	}
 	defer origem.Close()
-	if err := conferirOrigem(ctx, origem); err != nil {
+	// Tudo da origem é lido numa transação só: um retrato único, mesmo que algo ainda grave nela.
+	fonte, err := origem.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fonte.Rollback() }()
+	if err := conferirOrigem(ctx, fonte); err != nil {
 		return fmt.Errorf("origem: %w", err)
 	}
-	if err := conferirChave(ctx, origem, chave); err != nil {
+	if err := conferirChave(ctx, fonte, chave); err != nil {
 		return fmt.Errorf("origem: %w", err)
 	}
 
@@ -78,13 +85,12 @@ func migrar(ctx context.Context, caminho, databaseURL, chave string, saida io.Wr
 		return err
 	}
 	defer destino.Close()
-	copiadas, err := copiar(ctx, origem, destino)
+	// Copia e confere na mesma transação: se a conferência falhar, nada fica no destino.
+	copiadas, err := copiar(ctx, fonte, destino)
 	if err != nil {
-		return fmt.Errorf("copiando: %w", err)
+		return err
 	}
-	if err := conferirCopia(ctx, origem, destino); err != nil {
-		return fmt.Errorf("conferindo a cópia: %w", err)
-	}
+	// Os segredos já decifraram na origem e chegaram iguais; aqui é o código do serviço que lê.
 	if err := decifrarTudo(databaseURL, chave); err != nil {
 		return fmt.Errorf("conferindo os segredos: %w", err)
 	}
@@ -95,9 +101,23 @@ func migrar(ctx context.Context, caminho, databaseURL, chave string, saida io.Wr
 	return nil
 }
 
+// consulta é o que se lê de um banco: *sql.DB ou *sql.Tx.
+type consulta interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// tiposAceitos são os typeof() do SQLite que cada tipo aceita sem perder nada: um 1.5 numa coluna
+// inteira, por exemplo, viraria 1 no CAST e passaria despercebido.
+var tiposAceitos = map[tipo]string{
+	inteiro: "'integer'", inteiroNulo: "'integer','null'", booleano: "'integer'",
+	fracionario: "'real','integer'", texto: "'text'", textoNulo: "'text','null'",
+	instante: "'text'", instanteNulo: "'text','null'",
+}
+
 // conferirOrigem recusa um SQLite que não seja exatamente o esquema que tabelas.go conhece,
-// para nenhuma tabela ou coluna ficar para trás em silêncio.
-func conferirOrigem(ctx context.Context, db *sql.DB) error {
+// para nenhuma tabela ou coluna ficar para trás em silêncio, nem valor de tipo inesperado.
+func conferirOrigem(ctx context.Context, db consulta) error {
 	var versao int
 	if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&versao); err != nil {
 		return fmt.Errorf("lendo a versão do esquema: %w", err)
@@ -129,6 +149,16 @@ func conferirOrigem(ctx context.Context, db *sql.DB) error {
 		if err := mesmoConjunto("colunas de "+t.nome, cols, esperadas); err != nil {
 			return err
 		}
+		for _, c := range t.colunas {
+			var ruins int
+			q := `SELECT COUNT(*) FROM ` + t.nome + ` WHERE typeof(` + c.nome + `) NOT IN (` + tiposAceitos[c.tipo] + `)` //nolint:gosec // G202: só nomes fixos de tabelas.go
+			if err := db.QueryRowContext(ctx, q).Scan(&ruins); err != nil {
+				return err
+			}
+			if ruins > 0 {
+				return fmt.Errorf("%s.%s: %d valores de tipo inesperado", t.nome, c.nome, ruins)
+			}
+		}
 	}
 
 	// Texto puro iria para o WAL e para os backups do Postgres: a versão antiga do serviço já
@@ -143,7 +173,7 @@ func conferirOrigem(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func lerNomes(ctx context.Context, db *sql.DB, query string, args ...any) ([]string, error) {
+func lerNomes(ctx context.Context, db consulta, query string, args ...any) ([]string, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -169,11 +199,48 @@ func mesmoConjunto(o string, tem, quer []string) error {
 	return nil
 }
 
-// destinoVazio é o máximo de linhas por tabela num Postgres recém-criado: o prompt e o perfil
-// padrão, cada um com a atribuição global.
-var destinoVazio = map[string]int{"prompts": 1, "prompt_assignments": 1, "review_profiles": 1, "review_profile_assignments": 1}
+// padroes descreve o que um Postgres recém-criado pelo serviço já tem: o prompt e o perfil padrão,
+// nunca editados, cada um com a atribuição global. Qualquer outra linha é dado de alguém.
+var padroes = map[string]string{
+	"prompts":                    `name = 'Prompt Padrão' AND created_at = updated_at`,
+	"prompt_assignments":         `scope = 'global' AND prompt_id = (SELECT id FROM prompts WHERE name = 'Prompt Padrão')`,
+	"review_profiles":            `name = 'Diff' AND created_at = updated_at AND NOT include_related AND NOT agentic AND NOT execution AND max_iterations = 0`,
+	"review_profile_assignments": `scope = 'global' AND profile_id = (SELECT id FROM review_profiles WHERE name = 'Diff')`,
+}
 
-func copiar(ctx context.Context, origem, destino *sql.DB) (map[string]int, error) {
+// conferirDestinoVazio recusa um destino com qualquer dado além dos padrões do esquema, ou com
+// tabelas que o comando não conhece (o TRUNCATE ... CASCADE poderia apagá-las).
+func conferirDestinoVazio(ctx context.Context, tx *sql.Tx) error {
+	existentes, err := lerNomes(ctx, tx, `SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`)
+	if err != nil {
+		return err
+	}
+	conhecidas := map[string]bool{"schema_migrations": true}
+	for _, t := range tabelas {
+		conhecidas[t.nome] = true
+	}
+	for _, n := range existentes {
+		if !conhecidas[n] {
+			return fmt.Errorf("o destino tem a tabela %s, que este comando não conhece: use um banco vazio", n)
+		}
+	}
+	for _, t := range tabelas {
+		filtro := "TRUE"
+		if p, ok := padroes[t.nome]; ok {
+			filtro = "NOT (" + p + ")"
+		}
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+t.nome+` WHERE `+filtro).Scan(&n); err != nil { //nolint:gosec // G202: só nomes e filtros fixos
+			return err
+		}
+		if n > 0 {
+			return fmt.Errorf("o destino já tem dados em %s (%d linhas além dos padrões): use um banco vazio", t.nome, n)
+		}
+	}
+	return nil
+}
+
+func copiar(ctx context.Context, origem consulta, destino *sql.DB) (map[string]int, error) {
 	tx, err := destino.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -183,13 +250,13 @@ func copiar(ctx context.Context, origem, destino *sql.DB) (map[string]int, error
 	nomes := make([]string, len(tabelas))
 	for i, t := range tabelas {
 		nomes[i] = t.nome
-		var n int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+t.nome).Scan(&n); err != nil {
-			return nil, err
-		}
-		if n > destinoVazio[t.nome] {
-			return nil, fmt.Errorf("o destino já tem dados em %s (%d linhas): use um banco vazio", t.nome, n)
-		}
+	}
+	// Ninguém grava no destino entre a conferência e o fim da cópia (nem um pod que subiu antes da hora).
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE `+strings.Join(nomes, ", ")+` IN ACCESS EXCLUSIVE MODE`); err != nil {
+		return nil, fmt.Errorf("travando o destino: %w", err)
+	}
+	if err := conferirDestinoVazio(ctx, tx); err != nil {
+		return nil, err
 	}
 	// Tira os padrões do esquema: a origem traz os dela, com os ids que as atribuições usam.
 	if _, err := tx.ExecContext(ctx, `TRUNCATE `+strings.Join(nomes, ", ")+` RESTART IDENTITY CASCADE`); err != nil {
@@ -200,7 +267,7 @@ func copiar(ctx context.Context, origem, destino *sql.DB) (map[string]int, error
 	for _, t := range tabelas {
 		linhas, err := lerOrigem(ctx, origem, t)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", t.nome, err)
+			return nil, fmt.Errorf("copiando %s: %w", t.nome, err)
 		}
 		marcas := make([]string, len(t.colunas))
 		for i := range t.colunas {
@@ -223,6 +290,9 @@ func copiar(ctx context.Context, origem, destino *sql.DB) (map[string]int, error
 		}
 		copiadas[t.nome] = len(linhas)
 	}
+	if err := conferirCopia(ctx, origem, tx); err != nil {
+		return nil, fmt.Errorf("conferindo a cópia: %w", err)
+	}
 	return copiadas, tx.Commit()
 }
 
@@ -236,7 +306,7 @@ func (t tabela) lista() string {
 
 // lerOrigem lê a tabela do SQLite já nos tipos que o Postgres recebe. O SQLite aceita qualquer
 // valor em qualquer coluna, então cada um passa por CAST e por uma conversão que recusa o inesperado.
-func lerOrigem(ctx context.Context, db *sql.DB, t tabela) ([][]any, error) {
+func lerOrigem(ctx context.Context, db consulta, t tabela) ([][]any, error) {
 	exprs := make([]string, len(t.colunas))
 	for i, c := range t.colunas {
 		switch c.tipo {
@@ -342,7 +412,7 @@ func lerInstante(s string) (time.Time, error) {
 }
 
 // conferirCopia relê o destino e compara cada linha com a origem convertida.
-func conferirCopia(ctx context.Context, origem, destino *sql.DB) error {
+func conferirCopia(ctx context.Context, origem, destino consulta) error {
 	for _, t := range tabelas {
 		quer, err := lerOrigem(ctx, origem, t)
 		if err != nil {
@@ -367,7 +437,7 @@ func conferirCopia(ctx context.Context, origem, destino *sql.DB) error {
 	return nil
 }
 
-func lerDestino(ctx context.Context, db *sql.DB, t tabela) ([][]any, error) {
+func lerDestino(ctx context.Context, db consulta, t tabela) ([][]any, error) {
 	rows, err := db.QueryContext(ctx, `SELECT `+t.lista()+` FROM `+t.nome+` ORDER BY id`) //nolint:gosec // G202: só nomes fixos de tabelas.go, nunca entrada externa
 	if err != nil {
 		return nil, err
@@ -430,7 +500,7 @@ func igual(a, b any) bool {
 
 // conferirChave decifra cada segredo da origem antes de escrever no destino: com a chave errada,
 // nada é copiado. O formato é o do storage, base64(nonce || AES-256-GCM).
-func conferirChave(ctx context.Context, db *sql.DB, chave string) error {
+func conferirChave(ctx context.Context, db consulta, chave string) error {
 	k, err := base64.StdEncoding.DecodeString(chave)
 	if err != nil || len(k) != 32 {
 		return errors.New("AI_CONFIG_ENC_KEY precisa ser base64 de 32 bytes")

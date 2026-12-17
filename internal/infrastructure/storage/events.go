@@ -55,13 +55,15 @@ func (r *Repository) ListEvents(f domain.ReviewEventFilter) ([]domain.ReviewEven
 	if limit <= 0 {
 		limit = defaultEventsPageSize
 	}
+	// O SQLite tratava OFFSET negativo como 0; o Postgres recusa.
+	offset := max(f.Offset, 0)
 	var p params
 	where := eventWhere(&p, f)
 	rows, err := r.db.Query(
 		`SELECT id,client_name,project_ref,mr_iid,COALESCE(mr_id,0),mr_title,mr_url,author_username,
 		        prompt_tokens,completion_tokens,total_tokens,cost_usd,duration_ms,
 		        status,COALESCE(error_message,''),reviewed_at
-		 FROM review_events `+where+` ORDER BY reviewed_at DESC LIMIT `+p.add(limit)+` OFFSET `+p.add(f.Offset),
+		 FROM review_events `+where+` ORDER BY reviewed_at DESC LIMIT `+p.add(limit)+` OFFSET `+p.add(offset),
 		p.args...,
 	)
 	if err != nil {
