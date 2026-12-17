@@ -14,5 +14,5 @@ Instruções para qualquer agente de código (Claude Code, Codex e outros).
   ```
   O `npm run build` reescreve `internal/transport/http/frontend/dist/`; não commite essa mudança sem querer (`git checkout -- internal/transport/http/frontend/dist`).
 - **Commits:** uma linha só, `tipo: mensagem` (ex.: `fix: ...`, `feat: ...`), sem escopo, sem corpo e sem linha de coautor.
-- **Branches e PRs:** o remoto principal é o GitHub `PauloFH/code-reviewer`. Trabalhe num branch e abra PR; push no `main` dispara o deploy (após aprovação no ambiente `production`); o PR só testa e publica a imagem.
+- **Branches e PRs:** o remoto principal é o GitHub `PauloFH/code-reviewer`. Trabalhe num branch e abra PR; push no `main` dispara o deploy (após aprovação no ambiente `production`); o PR só testa.
 - **Testes** precisam falhar quando o comportamento quebra. Não escreva teste que copie a implementação ou que não possa falhar.

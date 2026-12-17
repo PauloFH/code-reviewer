@@ -21,7 +21,7 @@ Usuário / Plataforma Git
   Service 10.43.100.60:8080 — pod do code-reviewer, em qualquer nó amd64
         │
         ▼
-  PostgreSQL banco/pg (10.43.100.30:5432), banco e usuário code-reviewer
+  PostgreSQL banco/pg (10.43.100.30:5432), banco e usuário code_reviewer
 ```
 
 A porta 8080 **não é exposta** para a internet: a NetworkPolicy só deixa a entrada e as sondas do kubelet chegarem ao pod.
@@ -32,14 +32,16 @@ A porta 8080 **não é exposta** para a internet: a NetworkPolicy só deixa a en
 
 Tudo está em [`deploy/k8s/code-reviewer.yaml`](../deploy/k8s/code-reviewer.yaml). Aplique com `sudo k3s kubectl apply -f deploy/k8s/code-reviewer.yaml` na `vpsarm`.
 
-- **Imagem:** `ghcr.io/paulofh/code-reviewer`, privada, porque o binário leva o SDK privado.
-  - O CI publica uma tag por commit, e o `main` também como `:main`. É só amd64.
+- **Imagem:** `ghcr.io/paulofh/code-reviewer`, privada, porque o binário leva o SDK privado. É só amd64.
+  - O CI publica com o segredo `GHCR_TOKEN`, um token clássico do dono só com `write:packages`. Nunca use o `GITHUB_TOKEN`: o pacote que ele cria fica ligado a este repositório público e herda a visibilidade dele, ou seja, nasce público, e o GitHub não deixa um pacote público voltar a privado. Foi o que aconteceu na primeira publicação, apagada em seguida.
+  - Uma tag por commit, sem `:main`. O Deployment só aceita imagem por digest (`@sha256:`), que não muda depois de aprovada.
+  - Em PR, a imagem só é publicada com o rótulo `publicar-imagem`, para validar uma virada antes do merge.
   - Ela traz `git` e `ca-certificates` (a revisão agêntica clona repositórios) e roda como o usuário 10001, com a raiz só leitura.
 - **Sem disco do nó:** os checkouts da revisão agêntica (`WORKSPACE_DIR=/workspaces`) e o `/tmp` são `emptyDir` e somem com o pod.
   - O pod roda em qualquer nó amd64 (as Micro, com a toleration de `tamanho=micro`), e o Pod Security do namespace é `restricted`.
-- **Banco:** o PostgreSQL compartilhado `banco/pg`, com banco e usuário `code-reviewer`. Como criar está na seção "Dar um banco a um app" do repositório `infra-k3s`.
-  - A senha é gerada na VPS e fica no Secret `banco/pg-code-reviewer`.
-  - O `DATABASE_URL` monta essa senha (codificada para URL) com o IP fixo `10.43.100.30:5432`.
+- **Banco:** o PostgreSQL compartilhado `banco/pg`, com banco e usuário `code_reviewer` (sublinhado: o hífen exigiria aspas no SQL). Como criar está na seção "Dar um banco a um app" do repositório `infra-k3s`.
+  - A senha (hex, que dispensa codificar na URL) é gerada na VPS e fica no Secret `banco/pg-code-reviewer`.
+  - O `DATABASE_URL` é `postgres://code_reviewer:<senha>@10.43.100.30:5432/code_reviewer?sslmode=require`. O TLS não confere o certificado; entre os nós o tráfego já vai pelo Tailscale.
 - **Variáveis:** ficam no Secret `code-reviewer-env`. `DATABASE_URL` e `AI_CONFIG_ENC_KEY` são obrigatórias.
   - Para trocar uma variável sem imprimir as outras:
     ```bash
@@ -58,7 +60,7 @@ Tudo está em [`deploy/k8s/code-reviewer.yaml`](../deploy/k8s/code-reviewer.yaml
     unset u t
     ```
 - **Deploy:** depois da sua aprovação no ambiente `production`, o CI manda por SSH só `<commit> sha256:<digest>` para `cr-deploy@147.15.56.190`, cuja chave só executa `/usr/local/bin/code-reviewer-deploy` ([`deploy/code-reviewer-deploy.sh`](../deploy/code-reviewer-deploy.sh)).
-  - O script recusa o que não for o último commit do `main` e faz `kubectl set image` com a conta `code-reviewer-deploy`.
+  - O script recusa o que não for o último commit do `main` (confere de novo logo antes de trocar) e faz `kubectl set image` com a conta `code-reviewer-deploy`.
   - Depois espera o rollout e confere `https://reviewer.pauloholanda.com.br/healthz`. Se falhar, volta à imagem anterior.
   - A conta só altera este Deployment e lê seus pods. A política `code-reviewer-deploy-so-imagem` recusa qualquer mudança dela que não seja a imagem, e a `code-reviewer-imagem-propria` só aceita imagens `ghcr.io/paulofh/code-reviewer`. Não há mais binário, sudoers nem `ARTIFACT_KEY`.
 - **Um pod por vez (`Recreate`):** a renovação do OAuth da conta Claude troca o refresh token, e dois pods renovando juntos invalidariam o do outro. O pod antigo tem 90 s para drenar as revisões em andamento.
@@ -512,18 +514,18 @@ Descrito na seção "Produção atual: cluster k3s", acima. Como montar do zero:
      ```
    - ele precisa de `git`, `curl`, `flock` e `kubectl`.
 4. **A chave do CI:** fica em `/etc/ssh/authorized_keys.d/cr-deploy`, de root, com `restrict,command="/usr/local/bin/code-reviewer-deploy"`.
-5. **No GitHub:** segredos `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS` e `DEPLOY_TARGET` e a variável `DEPLOY_PORT`, todos no ambiente `production` (só `main`, com a sua aprovação), mais o `CI_GIT_TOKEN` do repositório.
+5. **No GitHub:** segredos `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS` e `DEPLOY_TARGET` e a variável `DEPLOY_PORT`, todos no ambiente `production` (só `main`, com a sua aprovação), mais o `CI_GIT_TOKEN` e o `GHCR_TOKEN` do repositório.
    - O `ARTIFACT_KEY` e o `BUILD_RUNNER` não são mais usados e podem ser apagados.
 
 O script é de root e não se atualiza pelo deploy: se `deploy/code-reviewer-deploy.sh` mudar, reinstale-o. Para voltar a uma versão anterior, use `git revert` no `main`, porque o script recusa commits superados.
 
-**PRs:** o CI roda em todo PR do próprio repositório e publica a imagem com a tag do commit, sem deploy. PR de fork não recebe segredos e não publica nada.
+**PRs:** o CI testa todo PR do próprio repositório. Só publica a imagem com o rótulo `publicar-imagem`, e nunca faz deploy. PR de fork não recebe segredos: roda só o front.
 
 Limites:
 
 - **Código aprovado:** ao aprovar um deploy, a imagem roda com o `DATABASE_URL` e a `AI_CONFIG_ENC_KEY`. A barreira é a sua aprovação. Depois de um deploy malicioso, `git revert` não basta: troque os segredos e a senha do banco.
 - **Token do SDK:** continua como segredo do CI, ao alcance do código do commit nos jobs de teste e de imagem.
-- **Chave de deploy:** quem a obtiver só consegue pôr no ar uma imagem `ghcr.io/paulofh/code-reviewer` já publicada, e só informando o último commit do `main`. Ela só existe no ambiente `production`.
+- **Chave de deploy:** quem a obtiver só consegue pôr no ar uma imagem `ghcr.io/paulofh/code-reviewer` já publicada (do `main` ou de um PR com o rótulo `publicar-imagem`), e só informando o último commit do `main`. Ela só existe no ambiente `production`.
 
 ---
 
