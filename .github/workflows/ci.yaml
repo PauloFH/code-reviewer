@@ -168,7 +168,10 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
+      # O commit do próprio PR, não o merge sintético com a base: a tag é esse commit.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Check GHCR_TOKEN
         env:

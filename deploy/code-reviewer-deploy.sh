@@ -42,9 +42,15 @@ fi
 
 k() { kubectl --kubeconfig "$KUBECONFIG_DEPLOY" -n code-reviewer "$@"; }
 anterior="$(k get deploy code-reviewer -o 'jsonpath={.spec.template.spec.containers[0].image}')"
+healthy() { curl -fsS -o /dev/null --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 "$HEALTH_URL"; }
+# Re-run com a imagem que já está no Deployment: não reinicia nada, mas só dá sucesso se ela estiver de pé.
 if [ "$anterior" = "$image" ]; then
-  echo "nada a fazer: $image já está no ar"
-  exit 0
+  if k rollout status deploy/code-reviewer --timeout=300s && healthy; then
+    echo "nada a fazer: $image já está no ar e saudável"
+    exit 0
+  fi
+  echo "erro: $image já está no Deployment, mas não está saudável" >&2
+  exit 7
 fi
 
 # Confere de novo logo antes de trocar: o main pode ter andado enquanto lia a imagem atual.
@@ -60,8 +66,6 @@ aplicar() {
   k set image deploy/code-reviewer "code-reviewer=$1" &&
     k rollout status deploy/code-reviewer --timeout=300s
 }
-healthy() { curl -fsS -o /dev/null --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 "$HEALTH_URL"; }
-
 if aplicar "$image" && healthy; then
   printf '%s %s\n' "$commit" "$image" > versao-ativa
   echo "deploy concluído: $commit $image"

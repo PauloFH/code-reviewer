@@ -29,7 +29,14 @@ case "\$*" in
   *" rollout status "*) echo 'deployment "code-reviewer" successfully rolled out'; [ ! -e "$tmp/rollout" ] ;;
 esac
 EOF
-printf '#!/bin/sh\necho "curl args=$*" >> "%s"\nexit "$(cat "%s/health" 2>/dev/null || echo 0)"\n' "$log" "$tmp" > "$tmp/bin/curl"
+# curl falso: falha com o código de $tmp/health, se existir, ou quando a imagem no ar é a de $tmp/ruim.
+cat > "$tmp/bin/curl" <<EOF
+#!/bin/sh
+echo "curl args=\$*" >> "$log"
+[ -e "$tmp/health" ] && exit "\$(cat "$tmp/health")"
+[ -e "$tmp/ruim" ] && [ "\$(cat "$tmp/imagem")" = "\$(cat "$tmp/ruim")" ] && exit 7
+exit 0
+EOF
 chmod +x "$tmp/bin/kubectl" "$tmp/bin/curl"
 
 git init -q --bare -b main "$tmp/remote.git"
@@ -76,17 +83,31 @@ tail -n1 "$log" | grep -q '^curl .*/healthz' || fail "health check não foi o ú
 : > "$log"
 run "$sha $v2" || fail "re-run da mesma imagem falhou"
 ! grep -q 'set image' "$log" || fail "re-run da mesma imagem reiniciou o pod"
+grep -q '^curl .*/healthz' "$log" || fail "re-run da mesma imagem não conferiu o /healthz"
 
-# Imagem nova que não fica saudável: volta à anterior e confere de novo.
+# Mesma imagem, mas fora do ar: o re-run não pode dar sucesso.
+: > "$log"
+printf '7' > "$tmp/health"
+if run "$sha $v2"; then fail "re-run deu sucesso com o serviço fora do ar"; fi
+! grep -q 'set image' "$log" || fail "re-run com o serviço fora do ar trocou a imagem"
+rm -f "$tmp/health"
+
+# Imagem nova que não fica saudável: volta à anterior, espera o rollout dela e confere que ficou de pé.
 git -C "$tmp/dev" commit -q --allow-empty -m v3
 git -C "$tmp/dev" push -q origin main
 sha3="$(git -C "$tmp/dev" rev-parse HEAD)"
 v3="sha256:$(printf v3 | sha256sum | cut -d' ' -f1)"
 : > "$log"
-printf '7' > "$tmp/health"
+echo "$repo@$v3" > "$tmp/ruim"
 if run "$sha3 $v3"; then fail "deploy passou com health check falhando"; fi
 [ "$(imagem)" = "$repo@$v2" ] || fail "não voltou à imagem anterior"
 [ "$(grep -c 'set image' "$log")" = 2 ] || fail "não reaplicou a imagem anterior"
+[ "$(grep -c 'rollout status' "$log")" = 2 ] || fail "o rollback não esperou o rollout"
+tail -n1 "$log" | grep -q '^curl .*/healthz' || fail "o rollback não conferiu o /healthz no fim"
+saida="$(SSH_ORIGINAL_COMMAND="$sha3 $v3" STATE_DIR="$tmp/state" REPO_URL="$tmp/remote.git" PATH="$tmp/bin:$PATH" \
+  bash "$script" 2>&1 || true)"
+grep -q 'rollback verificado' <<< "$saida" || fail "o rollback saudável não foi reconhecido"
+rm -f "$tmp/ruim"
 
 # Rollout que não termina (pod recusado ou sem subir): também volta.
 rm -f "$tmp/health"
