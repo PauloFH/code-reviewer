@@ -60,10 +60,15 @@ func scanTimestampsInUTC(_ context.Context, conn *pgx.Conn) error {
 	return nil
 }
 
+// connectWait is how long Open keeps retrying the first connection. A pod's
+// network is not routed in its first second in the cluster ("no route to
+// host"), and failing there only gets the pod restarted.
+var connectWait = 30 * time.Second
+
 func (r *Repository) open(encKey string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := r.db.PingContext(ctx); err != nil {
+	if err := r.ping(ctx); err != nil {
 		return fmt.Errorf("connecting to postgres: %w", err)
 	}
 	if err := runMigrations(ctx, r.db); err != nil {
@@ -77,6 +82,17 @@ func (r *Repository) open(encKey string) error {
 		r.enc = enc
 	}
 	return r.verifyKey()
+}
+
+func (r *Repository) ping(ctx context.Context) error {
+	deadline := time.Now().Add(connectWait)
+	for {
+		err := r.db.PingContext(ctx)
+		if err == nil || time.Now().After(deadline) || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(time.Second)
+	}
 }
 
 // verifyKey decrypts one stored secret, if any, so a wrong or missing key

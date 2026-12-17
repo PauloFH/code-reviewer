@@ -141,9 +141,17 @@ func TestClaimReviewIsOncePerMRAndUser(t *testing.T) {
 }
 
 func TestOpenRejectsBadURLWithoutLeakingPassword(t *testing.T) {
+	old := connectWait
+	connectWait = 2 * time.Second
+	t.Cleanup(func() { connectWait = old })
+	start := time.Now()
 	_, err := Open("postgres://u:segredo@127.0.0.1:1/db?connect_timeout=1", testEncKey)
 	if err == nil {
 		t.Fatal("Open on a closed port must fail")
+	}
+	// It keeps trying for connectWait (a new pod's network takes a moment), then gives up.
+	if waited := time.Since(start); waited < connectWait || waited > connectWait+10*time.Second {
+		t.Fatalf("Open gave up after %v, want about %v", waited, connectWait)
 	}
 	if strings.Contains(err.Error(), "segredo") {
 		t.Fatalf("error leaks the password: %q", err)
