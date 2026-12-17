@@ -206,7 +206,7 @@ func copiar(ctx context.Context, origem, destino *sql.DB) (map[string]int, error
 		for i := range t.colunas {
 			marcas[i] = fmt.Sprintf("$%d", i+1)
 		}
-		stmt, err := tx.PrepareContext(ctx, `INSERT INTO `+t.nome+` (`+t.lista()+`) VALUES (`+strings.Join(marcas, ", ")+`)`)
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO `+t.nome+` (`+t.lista()+`) VALUES (`+strings.Join(marcas, ", ")+`)`) //nolint:gosec // G202: só nomes fixos de tabelas.go, nunca entrada externa
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", t.nome, err)
 		}
@@ -218,7 +218,7 @@ func copiar(ctx context.Context, origem, destino *sql.DB) (map[string]int, error
 		}
 		stmt.Close()
 		// Ids explícitos não avançam a identidade: o próximo insert do serviço colidiria.
-		if _, err := tx.ExecContext(ctx, `SELECT setval(pg_get_serial_sequence('`+t.nome+`', 'id'), COALESCE(MAX(id), 0) + 1, false) FROM `+t.nome); err != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT setval(pg_get_serial_sequence('`+t.nome+`', 'id'), COALESCE(MAX(id), 0) + 1, false) FROM `+t.nome); err != nil { //nolint:gosec // G202: só nomes fixos de tabelas.go, nunca entrada externa
 			return nil, fmt.Errorf("%s: acertando a sequência: %w", t.nome, err)
 		}
 		copiadas[t.nome] = len(linhas)
@@ -248,7 +248,7 @@ func lerOrigem(ctx context.Context, db *sql.DB, t tabela) ([][]any, error) {
 			exprs[i] = "CAST(" + c.nome + " AS TEXT)"
 		}
 	}
-	rows, err := db.QueryContext(ctx, `SELECT `+strings.Join(exprs, ", ")+` FROM `+t.nome+` ORDER BY id`)
+	rows, err := db.QueryContext(ctx, `SELECT `+strings.Join(exprs, ", ")+` FROM `+t.nome+` ORDER BY id`) //nolint:gosec // G202: só nomes fixos de tabelas.go, nunca entrada externa
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +368,7 @@ func conferirCopia(ctx context.Context, origem, destino *sql.DB) error {
 }
 
 func lerDestino(ctx context.Context, db *sql.DB, t tabela) ([][]any, error) {
-	rows, err := db.QueryContext(ctx, `SELECT `+t.lista()+` FROM `+t.nome+` ORDER BY id`)
+	rows, err := db.QueryContext(ctx, `SELECT `+t.lista()+` FROM `+t.nome+` ORDER BY id`) //nolint:gosec // G202: só nomes fixos de tabelas.go, nunca entrada externa
 	if err != nil {
 		return nil, err
 	}
