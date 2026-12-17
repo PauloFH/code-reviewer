@@ -39,8 +39,14 @@ func (r *Repository) GetClient(name string) (*domain.Client, error) {
 	return &c, nil
 }
 
+const (
+	insertClientSQL = `INSERT INTO clients(name,platform,base_url,token,webhook_secret,username,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$7)`
+	seedClientSQL = insertClientSQL + ` ON CONFLICT (name) DO NOTHING`
+)
+
 func (r *Repository) CreateClient(c domain.Client) (*domain.Client, error) {
-	if err := r.insertClient(``, c); err != nil {
+	if err := r.insertClient(insertClientSQL, c); err != nil {
 		return nil, err
 	}
 	return r.GetClient(c.Name)
@@ -49,21 +55,20 @@ func (r *Repository) CreateClient(c domain.Client) (*domain.Client, error) {
 // SeedClients inserts the clients whose name is not stored yet.
 func (r *Repository) SeedClients(clients []domain.Client) error {
 	for _, c := range clients {
-		if err := r.insertClient(` ON CONFLICT (name) DO NOTHING`, c); err != nil {
+		if err := r.insertClient(seedClientSQL, c); err != nil {
 			return fmt.Errorf("seeding client %q: %w", c.Name, err)
 		}
 	}
 	return nil
 }
 
-func (r *Repository) insertClient(onConflict string, c domain.Client) error {
+func (r *Repository) insertClient(query string, c domain.Client) error {
 	token, secret := c.Token, c.WebhookSecret
 	if err := r.encryptEach(&token, &secret); err != nil {
 		return fmt.Errorf("encrypting client secrets: %w", err)
 	}
 	t := now()
-	_, err := r.db.Exec(`INSERT INTO clients(name,platform,base_url,token,webhook_secret,username,created_at,updated_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$7)`+onConflict,
+	_, err := r.db.Exec(query,
 		c.Name, c.Platform, c.BaseURL, token, secret, c.Username, t)
 	if isUnique(err) {
 		return fmt.Errorf("client %q: %w", c.Name, domain.ErrConflict)
