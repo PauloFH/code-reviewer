@@ -64,6 +64,15 @@ jobs:
           install-mode: goinstall
           skip-cache: true
 
+      - name: golangci-lint (migrar-sqlite)
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
+          install-mode: goinstall
+          skip-cache: true
+          working-directory: tools/migrar-sqlite
+          args: --config ../../.golangci.yml
+
       # Go vulnerability check
       - name: govulncheck
         run: |
