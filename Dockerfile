@@ -18,8 +18,8 @@ RUN npm run build
 # não baixa Go novo; uma tag flutuante em cache poderia compilar com stdlib vulnerável.
 FROM golang:1.26.10-alpine AS go-builder
 
-# CGO is required by go-sqlite3; git is required to fetch the private SDK module
-RUN apk add --no-cache gcc musl-dev git
+# git fetches the private SDK module; no CGo (pgx is pure Go), so the binary is static
+RUN apk add --no-cache git
 
 # The SDK lives on the private Gitea: skip the public proxy/checksum DB for it
 ENV GOPRIVATE=git.pauloholanda.com.br/*
@@ -48,24 +48,28 @@ COPY . .
 COPY --from=frontend-builder /web/../internal/transport/http/frontend/dist \
      ./internal/transport/http/frontend/dist
 
-RUN CGO_ENABLED=1 GOOS=linux go build -ldflags="-s -w" -o code-reviewer ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o code-reviewer ./cmd/server
 
 # ─────────────────────────────────────────────
 # Stage 3: minimal runtime image
 # ─────────────────────────────────────────────
-FROM alpine:3.20
+FROM alpine:3.22
 
-RUN apk add --no-cache ca-certificates tzdata
+# git: the agentic review clones the MR's repository; ca-certificates: HTTPS to platforms and AIs
+RUN apk add --no-cache ca-certificates tzdata git \
+ && adduser -D -H -u 10001 -h /tmp code-reviewer
 
 WORKDIR /app
+COPY --from=go-builder /app/code-reviewer /usr/local/bin/code-reviewer
 
-COPY --from=go-builder /app/code-reviewer .
-
-RUN mkdir -p /app/data
+# Non-root with a read-only root filesystem in mind: everything written goes to
+# /tmp and WORKSPACE_DIR (emptyDir volumes in deploy/k8s), and git keeps HOME there.
+USER 10001:10001
+ENV HOME=/tmp WORKSPACE_DIR=/tmp/workspaces
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
   CMD wget -qO- http://localhost:8080/healthz || exit 1
 
-CMD ["./code-reviewer"]
+CMD ["code-reviewer"]

@@ -19,7 +19,7 @@ Suporta **GitLab**, **GitLab self-hosted**, **GitHub** e **Gitea** (incluindo in
 Plataforma Git → POST /webhook/{clientName} → validação de secret
     → parse do payload → busca MR + diff via API
     → envia diff para IA → posta comentário no MR
-    → persiste registro (SQLite) para garantir idempotência
+    → persiste registro (PostgreSQL) para garantir idempotência
 ```
 
 O review é gerado **uma única vez por MR**, quando o usuário configurado (`username`) é marcado como reviewer ou assignee pela primeira vez. Reenvios de webhook, novos commits, alterações de título ou reinicializações do serviço não disparam um segundo review.
@@ -30,9 +30,9 @@ Além do comentário completo, o serviço tenta publicar comentários inline no 
 
 ## Pré-requisitos
 
-- Go 1.26.10+ (com CGo habilitado, necessário para SQLite)
+- Go 1.26.10+
 - Acesso de leitura ao módulo privado `git.pauloholanda.com.br/paulorh/sdk-claude-oauth-go` (veja "Módulo privado" abaixo)
-- GCC / musl-dev (Linux) ou Xcode CLT (macOS) — para o driver SQLite
+- PostgreSQL 18 (o `docker-compose.yml` sobe um)
 - Docker + Docker Compose (para execução containerizada)
 
 ---
@@ -62,7 +62,7 @@ cp .env.example .env
 | `AI_TIMEOUT_SECONDS` | `120` | Timeout para chamadas à IA e à API das plataformas Git |
 | `AI_PRICE_PER_M_INPUT_TOKENS` | `3.0` | Preço por milhão de tokens de entrada (USD) |
 | `AI_PRICE_PER_M_OUTPUT_TOKENS` | `15.0` | Preço por milhão de tokens de saída (USD) |
-| `DATABASE_PATH` | `./data/reviewer.db` | Caminho do arquivo SQLite |
+| `DATABASE_URL` | — | Conexão PostgreSQL, `postgres://usuário:senha@host:5432/banco` (obrigatória) |
 | `CLIENTS_CONFIG_PATH` | `./clients.json` | Caminho para o arquivo de clientes |
 | `DASHBOARD_USER` | `admin` | Usuário do dashboard |
 | `DASHBOARD_PASSWORD` | — | Senha do dashboard (obrigatória para login) |
@@ -241,7 +241,7 @@ docker compose logs -f
 docker compose down
 ```
 
-O banco SQLite é persistido em `./data/reviewer.db` via volume.
+O PostgreSQL do compose guarda os dados no volume `postgres`.
 
 ---
 
@@ -349,7 +349,7 @@ go tool cover -html=coverage.out -o coverage.html
 │   │   │   ├── gitlab/                        # GitLab cloud e self-hosted
 │   │   │   ├── github/                        # GitHub cloud e Enterprise
 │   │   │   └── gitea/                         # Gitea e Gitea self-hosted
-│   │   └── storage/                           # SQLite repository (migrations versionadas)
+│   │   └── storage/                           # repositório PostgreSQL (migrations versionadas)
 │   ├── transport/http/                        # Webhooks, API REST, SSE, SPA embed
 │   └── usecase/                               # Pipeline de review + CRUD de clients + custo
 ├── web/                                       # Frontend Vue 3 + TypeScript + Vite
@@ -421,8 +421,7 @@ O botão **Testar** (ou `POST /api/v1/ai-configs/{id}/test`) roda um review de u
 
 ## Limitações conhecidas
 
-- **SQLite single-writer:** o banco usa WAL mode com `MaxOpenConns=1`. Para alta concorrência de webhooks, considere migrar para PostgreSQL implementando a interface `domain.ReviewRepository`.
 - **Diff grande:** diffs maiores que 80 KB são truncados antes de enviar para a IA. Arquivos gerados, lockfiles e artefatos de build são filtrados automaticamente.
-- **Retry de webhook:** se o serviço retornar `5xx`, a plataforma pode reenviar o webhook. A idempotência via SQLite previne comentários duplicados na maioria dos casos.
+- **Retry de webhook:** se o serviço retornar `5xx`, a plataforma pode reenviar o webhook. A idempotência no banco (restrição única da claim) previne comentários duplicados na maioria dos casos.
 - **Sem suporte a GitLab Enterprise features:** o cliente GitLab usa apenas a API v4 pública.
 - **Sem autenticação no `/healthz`:** público por design para facilitar probes de infraestrutura.

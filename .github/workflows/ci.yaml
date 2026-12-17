@@ -3,6 +3,10 @@ name: CI/CD
 on:
   push:
     branches: [main]
+  # PRs só testam. Publicar a imagem de um PR (para validar antes do merge) exige o rótulo
+  # publicar-imagem, que só o dono do repositório põe; o deploy fica só no main.
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -14,6 +18,8 @@ concurrency:
 
 jobs:
   go-quality:
+    # PR de fork não recebe o CI_GIT_TOKEN, e sem ele o SDK privado não baixa: não roda.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     env:
       # The Go module git.pauloholanda.com.br/paulorh/sdk-claude-oauth-go is
@@ -62,19 +68,44 @@ jobs:
           install-mode: goinstall
           skip-cache: true
 
+      - name: golangci-lint (migrar-sqlite)
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
+          install-mode: goinstall
+          skip-cache: true
+          working-directory: tools/migrar-sqlite
+          args: --config ../../.golangci.yml
+
       # Go vulnerability check
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
+          cd tools/migrar-sqlite && govulncheck ./...
 
       - name: Deploy script test
         run: bash deploy/deploy_test.sh
 
-  go-test-arm:
-    runs-on: ubuntu-24.04-arm
+  # Os testes do storage e do migrar-sqlite rodam contra um Postgres de verdade, da mesma versão do cluster.
+  go-test:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: teste
+          POSTGRES_DB: teste
+          # o banco do cluster roda em America/Sao_Paulo: os testes também, para pegar erro de fuso
+          TZ: America/Sao_Paulo
+          PGTZ: America/Sao_Paulo
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       GOPRIVATE: git.pauloholanda.com.br/*
+      TEST_DATABASE_URL: postgres://postgres:teste@localhost:5432/teste?sslmode=disable
     steps:
       - uses: actions/checkout@v4
 
@@ -95,10 +126,10 @@ jobs:
           git config --global url."https://${CI_GIT_TOKEN}@git.pauloholanda.com.br/".insteadOf "https://git.pauloholanda.com.br/"
 
       - name: Go tests
-        run: go test ./...
+        run: go test -race ./...
 
-      - name: Go build
-        run: CGO_ENABLED=1 go build -o /dev/null ./cmd/server
+      - name: migrar-sqlite tests
+        run: cd tools/migrar-sqlite && go test -race ./...
 
   frontend:
     runs-on: ubuntu-latest
@@ -121,94 +152,84 @@ jobs:
       - name: Frontend build
         run: cd web && npm run build
 
-  # Compila aqui para o servidor não precisar de token, Go, Node nem rodar o build do commit.
-  # Sem a chave de deploy: o código do commit roda neste job e não pode alcançá-la.
-  build:
-    needs: [go-quality, go-test-arm, frontend]
-    # Mesmo Ubuntu e arquitetura do servidor; ARM usa BUILD_RUNNER=ubuntu-24.04-arm.
-    runs-on: ${{ vars.BUILD_RUNNER || 'ubuntu-24.04' }}
+  # Imagem privada no GHCR (o binário contém o SDK privado): amd64, a arquitetura das Micro onde o pod roda.
+  # Publicada com o GHCR_TOKEN (token do dono, só write:packages), nunca com o GITHUB_TOKEN: o pacote que o
+  # GITHUB_TOKEN cria fica ligado a este repositório público e herda a visibilidade dele, ou seja, público.
+  # Sem cache de camadas do GitHub Actions: ele guardaria o código do SDK. Só a tag do commit (nada de :main).
+  image:
+    needs: [go-quality, go-test, frontend]
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(github.event.pull_request.labels.*.name, 'publicar-imagem'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     outputs:
-      checksum: ${{ steps.package.outputs.checksum }}
+      digest: ${{ steps.push.outputs.digest }}
     steps:
+      # O commit do próprio PR, não o merge sintético com a base: a tag é esse commit.
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      - name: Build frontend
-        run: cd web && npm ci --ignore-scripts && npm run build
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          check-latest: true
-          cache: false
-
-      # Helper com reset: o token não vai para ps nem para ~/.gitconfig.
-      - name: Build binary
+      - name: Check GHCR_TOKEN
         env:
-          CI_GIT_TOKEN: ${{ secrets.CI_GIT_TOKEN }}
-          GOPRIVATE: git.pauloholanda.com.br/*
-          GIT_CONFIG_COUNT: '2'
-          GIT_CONFIG_KEY_0: credential.https://git.pauloholanda.com.br.helper
-          GIT_CONFIG_VALUE_0: ''
-          GIT_CONFIG_KEY_1: credential.https://git.pauloholanda.com.br.helper
-          GIT_CONFIG_VALUE_1: '!f() { test "$1" = get && printf "username=oauth2\npassword=%s\n" "$CI_GIT_TOKEN"; }; f'
-        run: CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o code-reviewer ./cmd/server
-
-      # Artefato de repositório público é baixável por qualquer pessoa logada, e o binário contém o SDK privado.
-      - name: Encrypt binary
-        id: package
-        env:
-          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
-          if [ -z "$ARTIFACT_KEY" ]; then
-            echo "::error::secret ARTIFACT_KEY is empty or not set"
+          if [ -z "$GHCR_TOKEN" ]; then
+            echo "::error::secret GHCR_TOKEN is empty or not set (classic token with write:packages only)"
             exit 1
           fi
-          echo "checksum=$(sha256sum code-reviewer | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in code-reviewer -out code-reviewer.enc
 
-      - uses: actions/upload-artifact@v4
+      - uses: docker/login-action@v3
         with:
-          name: code-reviewer
-          path: code-reviewer.enc
-          retention-days: 1
-          if-no-files-found: error
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ghcr.io/paulofh/code-reviewer:${{ github.event.pull_request.head.sha || github.sha }}
+          secrets: |
+            git_token=${{ secrets.CI_GIT_TOKEN }}
 
   # Espera a aprovação do ambiente production. Sem checkout: nenhum código do commit roda perto da chave.
   deploy:
-    needs: build
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: code-reviewer
-
-      # A chave só executa deploy/code-reviewer-deploy.sh (forced command); ver docs/deployment.md.
+      # A chave só executa deploy/code-reviewer-deploy.sh (forced command), que só troca a imagem
+      # do Deployment pelo digest recebido; ver docs/deployment.md.
       - name: Deploy via SSH
         env:
-          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
-          CHECKSUM: ${{ needs.build.outputs.checksum }}
+          DIGEST: ${{ needs.image.outputs.digest }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_TARGET: ${{ secrets.DEPLOY_TARGET }}
           DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
         run: |
-          for name in ARTIFACT_KEY CHECKSUM DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS DEPLOY_TARGET DEPLOY_PORT; do
+          for name in DIGEST DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS DEPLOY_TARGET DEPLOY_PORT; do
             if [ -z "${!name}" ]; then
               echo "::error::$name is empty or not set"
               exit 1
             fi
           done
           umask 077
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in code-reviewer.enc -out "$RUNNER_TEMP/code-reviewer"
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$RUNNER_TEMP/deploy_key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
           ssh -i "$RUNNER_TEMP/deploy_key" -p "$DEPLOY_PORT" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o ServerAliveInterval=30 \
-            "$DEPLOY_TARGET" "$GITHUB_SHA $CHECKSUM" < "$RUNNER_TEMP/code-reviewer"
+            "$DEPLOY_TARGET" "$GITHUB_SHA $DIGEST" < /dev/null

@@ -12,7 +12,7 @@ const EMAIL = 'paulorfholanda@gmail.com'
 
     <main class="texto">
       <h1>Política de privacidade</h1>
-      <p class="data">Atualizada em 9 de novembro de 2026.</p>
+      <p class="data">Atualizada em 16 de dezembro de 2026.</p>
 
       <p>
         Esta política explica quais dados pessoais esta instância do Mergeye trata, por quê e com quem os compartilha,
@@ -63,8 +63,9 @@ const EMAIL = 'paulorfholanda@gmail.com'
         O histórico de revisões (cliente, projeto, título, link, nome de usuário do autor, tokens, custo, situação e
         mensagem de erro) é guardado por 12 meses e apagado automaticamente depois disso. No mesmo prazo é apagada a
         cópia do texto da revisão; fica só o registro de que aquele merge request já foi revisado (cliente, projeto,
-        número e usuário do robô), para não revisá-lo duas vezes. Base legal: legítimo interesse do titular do
-        repositório em revisar o código (art. 7º, IX).
+        número e usuário do robô), para não revisá-lo duas vezes. As cópias de segurança do banco de dados guardam o
+        que foi apagado por até 14 dias. Base legal: legítimo interesse do titular do repositório em revisar o código
+        (art. 7º, IX).
       </p>
 
       <h2>Com quem compartilhamos</h2>
