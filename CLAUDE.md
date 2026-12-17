@@ -81,7 +81,7 @@ transport/http  →  usecase  →  domain interfaces
 
 - **domain** — entidades e contratos. Sem dependências externas.
 - **usecase** — orquestra a regra de negócio. Depende só do domain.
-- **infrastructure** — implementa os contratos: platform clients, AI, SQLite, logger.
+- **infrastructure** — implementa os contratos: platform clients, AI, PostgreSQL, logger.
 - **transport** — recebe webhooks HTTP, valida, chama usecase.
 - **config** — lê env vars e `clients.json`.
 
@@ -94,9 +94,13 @@ transport/http  →  usecase  →  domain interfaces
 3. `internal/infrastructure/platform/factory.go` — `case` em `Factory.Build`
 4. `web/src/domain.ts` — entrada em `PLATFORMS` (rótulo e iniciais)
 
-### Trocar SQLite por outro banco
+### Trocar o banco
 
-Implemente os repositórios de `internal/domain/repository.go` no novo pacote de storage e substitua a injeção em `cmd/server/main.go`. Nenhuma outra parte muda.
+O storage é PostgreSQL (`internal/infrastructure/storage`, driver pgx pela `database/sql`). Para outro banco, implemente os repositórios de `internal/domain/repository.go` num novo pacote e substitua a injeção em `cmd/server/main.go`. Nenhuma outra parte muda.
+
+### Mudar o esquema do banco
+
+Acrescente uma migration ao fim de `migrations` em `internal/infrastructure/storage/migrations.go`; nunca edite uma que já rodou. `Open` aplica as pendentes no boot, cada uma numa transação, sob um `pg_advisory_lock` (dois pods subindo juntos não aplicam a mesma duas vezes). Datas são `TIMESTAMPTZ` lidas em UTC (o banco do cluster roda em `America/Sao_Paulo`); dia de calendário, com `AT TIME ZONE 'UTC'`.
 
 ### Trocar a API de IA
 
@@ -128,7 +132,7 @@ Os parâmetros públicos do fluxo (client_id, endpoints, escopos, header beta) f
 | `internal/infrastructure/ai/payload.go` | Tabela das seções da revisão: gera o schema do prompt, decodifica e monta o Markdown |
 | `internal/infrastructure/ai/diff.go` | Modelo de linhas do diff: filtra, anota `[new:N]` e valida comentários inline |
 | `internal/infrastructure/ai/oauth_claude.go` | Fluxo OAuth Claude (PKCE, exchange, refresh) |
-| `internal/infrastructure/storage/storage.go` | `Open`: migra, verifica a chave e cifra segredos legados antes de devolver o repositório |
+| `internal/infrastructure/storage/storage.go` | `Open`: conecta ao Postgres (`DATABASE_URL`), migra e verifica a chave antes de devolver o repositório |
 | `internal/infrastructure/storage/library.go` | CRUD genérico (`record[T]`) e resolução por escopo (`scopedLibrary[T]`) |
 | `internal/usecase/process_merge_request.go` | Toda a regra de negócio da revisão |
 | `internal/transport/http/server.go` | Todas as rotas e o papel exigido por cada uma |
@@ -141,14 +145,14 @@ Os parâmetros públicos do fluxo (client_id, endpoints, escopos, header beta) f
 ```bash
 cp .env.example .env
 cp clients.example.json clients.json
-mkdir -p data
-# editar .env e clients.json com dados reais
+# editar .env e clients.json com dados reais; DATABASE_URL aponta para um PostgreSQL
+docker compose up -d postgres
 go run ./cmd/server
 ```
 
 Go >= 1.26.10. A lib `git.pauloholanda.com.br/paulorh/sdk-claude-oauth-go` é privada: use `GOPRIVATE=git.pauloholanda.com.br/*` e credencial de leitura no Git. O build Docker exige o segredo `git_token` (`docker compose up --build` lê `CI_GIT_TOKEN` do ambiente do host).
 
-CI e deploy rodam no GitHub Actions (`.github/workflows/ci.yaml`): push no `main` testa e compila em runners hospedados; depois da aprovação no ambiente `production`, envia o binário por SSH ao `deploy/code-reviewer-deploy.sh`, instalado no servidor como comando forçado da chave. O servidor não tem token nem código. Em produção, o serviço roda num pod do cluster k3s (`deploy/k8s/code-reviewer.yaml`) com o binário de `/opt/code-reviewer` e as variáveis num Secret, atrás da entrada única do cluster. O deploy zera e volta a réplica em vez de reiniciar o systemd. Preparação em `docs/deployment.md`.
+CI e deploy rodam no GitHub Actions (`.github/workflows/ci.yaml`). Em todo PR do repositório e em todo push no `main`, o CI testa contra um Postgres de serviço e publica a imagem privada `ghcr.io/paulofh/code-reviewer` (amd64, tag = commit; o `main` também como `:main`). No `main`, depois da aprovação no ambiente `production`, manda por SSH só `<commit> sha256:<digest>` ao `deploy/code-reviewer-deploy.sh`, o comando forçado da chave, que faz `kubectl set image` com uma conta que só troca a imagem. Em produção o serviço roda num pod do cluster k3s (`deploy/k8s/code-reviewer.yaml`), em qualquer nó amd64, com as variáveis num Secret e os dados no PostgreSQL do cluster (`banco/pg`), atrás da entrada única. Nada fica no disco do nó. Detalhes em `docs/deployment.md`.
 
 ## Rotas
 
@@ -156,23 +160,28 @@ Ficam em `internal/transport/http/server.go` (`NewServer`), cada uma com o papel
 
 ## Variáveis de ambiente obrigatórias
 
+`DATABASE_URL` é a conexão PostgreSQL (`postgres://usuário:senha@host:5432/banco`); sem ela, o boot falha.
+
 `AI_PROVIDER` define o **fallback** de IA (`gemini` ou `chat_completions`), usado quando nenhuma `AIConfig` for resolvida no banco. Para Gemini, `GEMINI_API_KEY` é obrigatória; `GEMINI_BASE_URL` e `GEMINI_MODEL` têm defaults. Para `chat_completions`, `AI_BASE_URL` e `AI_TOKEN` são obrigatórias.
 
-`AI_CONFIG_ENC_KEY` (base64 de 32 bytes) cifra as credenciais de IA gravadas pelo frontend e o `token`/`webhook_secret` dos clients (coluna `secrets_encrypted`; linhas antigas em texto puro são cifradas no boot por `storage.Open`, depois de conferir que a chave decifra o que já está gravado). Na prática é obrigatória assim que existe um client — sem ela, o boot falha rápido. Gere com `openssl rand -base64 32` e **mantenha estável** (chave diferente torna os segredos ilegíveis).
+`AI_CONFIG_ENC_KEY` (base64 de 32 bytes) cifra as credenciais de IA gravadas pelo frontend e o `token`/`webhook_secret` dos clients; `storage.Open` confere no boot que a chave decifra o que já está gravado. Na prática é obrigatória assim que existe um client — sem ela, o boot falha rápido. Gere com `openssl rand -base64 32` e **mantenha estável** (chave diferente torna os segredos ilegíveis).
 
-A revisão agêntica (perfil com `agentic`) usa variáveis opcionais com defaults: `WORKSPACE_DIR` (raiz dos checkouts efêmeros, default `./data/workspaces`), `AGENTIC_CLONE_DEPTH` (profundidade do clone, default `1`; 0 = clone completo), `AGENTIC_TIMEOUT_SECONDS` (timeout das operações git, default `120`) e `GITLAB_REPOS_PATH` (raiz do `@hashed` para clone local same-machine; vazio = só remoto). O `WORKSPACE_DIR` fica sob `data/` (já no `.gitignore`).
+A revisão agêntica (perfil com `agentic`) usa variáveis opcionais com defaults: `WORKSPACE_DIR` (raiz dos checkouts efêmeros, default `./data/workspaces`; na imagem, `/tmp/workspaces`; no cluster, um `emptyDir` em `/workspaces`), `AGENTIC_CLONE_DEPTH` (profundidade do clone, default `1`; 0 = clone completo), `AGENTIC_TIMEOUT_SECONDS` (timeout das operações git, default `120`) e `GITLAB_REPOS_PATH` (raiz do `@hashed` para clone local same-machine; vazio = só remoto). Localmente, o `WORKSPACE_DIR` fica sob `data/` (já no `.gitignore`).
 
 A camada `execution` usa `SANDBOX_IMAGE` (imagem Docker; vazio = desabilitado), `SANDBOX_CPUS` (default `2`), `SANDBOX_MEMORY` (default `2g`) e `SANDBOX_TIMEOUT_SECONDS` (default `120`).
 
 ## Testes
 
-Testes unitários, sem serviços externos: fakes via interfaces, `httptest` e SQLite em arquivo temporário (`storage`).
+Fakes via interfaces e `httptest`. O `storage` e o `tools/migrar-sqlite` rodam contra um PostgreSQL de verdade, apontado por `TEST_DATABASE_URL`: cada teste cria o próprio schema e o apaga no fim. Sem a variável, esses testes pulam; no CI (`CI` definido), falham.
 
 ```bash
+docker run -d --name cr-pg-teste -e POSTGRES_PASSWORD=teste -e POSTGRES_DB=teste -p 127.0.0.1:55432:5432 postgres:18 -c timezone=America/Sao_Paulo
+export TEST_DATABASE_URL='postgres://postgres:teste@127.0.0.1:55432/teste?sslmode=disable'
 go test -race ./...
+(cd tools/migrar-sqlite && go test -race ./...)
 cd web && npm test   # node --test; lógica testável fica em módulos .ts, não em .vue
 ```
 
 ## Dependências externas
 
-`github.com/mattn/go-sqlite3` (CGo), `golang.org/x/crypto` (bcrypt) e a lib privada `sdk-claude-oauth-go`. O resto é stdlib.
+`github.com/jackc/pgx/v5` (PostgreSQL, Go puro: o binário sai sem CGo), `golang.org/x/crypto` (bcrypt) e a lib privada `sdk-claude-oauth-go`. O resto é stdlib. O `modernc.org/sqlite` só existe no módulo à parte `tools/migrar-sqlite`, o comando que copiou o SQLite antigo para o Postgres.

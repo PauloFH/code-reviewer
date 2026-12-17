@@ -1,15 +1,12 @@
 # Guia de Implantação
 
-Implantação do Code Reviewer em servidor Linux sem Docker. Recomendado para VMs com recursos limitados (1 GB RAM ou menos).
+Em produção, o Code Reviewer roda no cluster k3s, com imagem própria e dados no PostgreSQL do cluster. A seção seguinte descreve essa instalação.
 
-**Testado em:** Canonical Ubuntu 24.04 Minimal · 1 GHz · 1 GB RAM  
-**Runtime:** binário Go autocontido + Nginx + systemd
+As seções numeradas, de 1 a 17, descrevem a instalação antiga numa VM com Nginx, systemd e SQLite. Valem só como referência de Nginx, Cloudflare e webhooks: o serviço agora exige PostgreSQL (`DATABASE_URL`) e não guarda nada em disco.
 
 ---
 
 ## Arquitetura
-
-Produção atual (cluster k3s, seção seguinte):
 
 ```
 Usuário / Plataforma Git
@@ -21,34 +18,80 @@ Usuário / Plataforma Git
   Entrada única do cluster — Traefik na conta2-arm (só aceita IPs do Cloudflare)
         │ HTTP pela rede do cluster
         ▼
-  Service 10.43.100.60:8080 — pod do code-reviewer (Go), no nó code-reviewer
+  Service 10.43.100.60:8080 — pod do code-reviewer, em qualquer nó amd64
+        │
+        ▼
+  PostgreSQL banco/pg (10.43.100.30:5432), banco e usuário code-reviewer
 ```
 
-A porta 8080 **não é exposta** para a internet: a NetworkPolicy só deixa a entrada e o próprio nó chegarem ao pod.
-
-O resto deste guia (a partir da seção 1) descreve a instalação original numa VM com Nginx e systemd, em que o Nginx repassa para `localhost:8080`. Ela continua valendo para montar um servidor do zero.
+A porta 8080 **não é exposta** para a internet: a NetworkPolicy só deixa a entrada e as sondas do kubelet chegarem ao pod.
 
 ---
 
 ## Produção atual: cluster k3s
 
-Em produção, o serviço roda no cluster k3s da VPS, no nó `code-reviewer` (a mesma VM), descrito em [`deploy/k8s/code-reviewer.yaml`](../deploy/k8s/code-reviewer.yaml). O que muda em relação às seções de systemd abaixo, que continuam valendo para uma instalação avulsa:
+Tudo está em [`deploy/k8s/code-reviewer.yaml`](../deploy/k8s/code-reviewer.yaml). Aplique com `sudo k3s kubectl apply -f deploy/k8s/code-reviewer.yaml` na `vpsarm`.
 
-- **O pod roda o binário de `/opt/code-reviewer`**, que o CI continua entregando ali, numa imagem `buildpack-deps:noble-scm` fixada por digest. Ela é Ubuntu 24.04 (mesma glibc do build) com `git` e `ca-certificates`, que as revisões usam. Não há imagem publicada, porque o binário leva o SDK privado. O pod usa a rede do nó, então segue ouvindo na 8080 atrás do Nginx, e `data/`, `clients.json` e os donos dos arquivos não mudam.
-- **As variáveis do `.env` ficam no Secret `code-reviewer-env`** do namespace `code-reviewer`. Depois de mudar o `.env`, recrie o Secret e o pod:
-  ```bash
-  sudo cat /opt/code-reviewer/.env | ssh vpsarm 'sudo k3s kubectl -n code-reviewer create secret generic code-reviewer-env --from-env-file=/dev/stdin --dry-run=client -o yaml | sudo k3s kubectl apply -f -'
-  k() { sudo -u cr-deploy kubectl --kubeconfig /home/cr-deploy/.kube/code-reviewer-deploy.yaml -n code-reviewer "$@"; }
-  k scale deploy/code-reviewer --replicas=0 && k wait --for=delete pod -l app=code-reviewer --timeout=120s && k scale deploy/code-reviewer --replicas=1
-  ```
-- **O deploy zera a réplica e sobe de novo em vez de `systemctl restart`.** Ele espera o processo antigo sair antes de subir o novo, porque o app drena as revisões em andamento e o pod tem 90 s para encerrar. Assim nunca há dois processos no mesmo SQLite. O `cr-deploy` usa o kubeconfig `~/.kube/code-reviewer-deploy.yaml`, da conta `code-reviewer-deploy`, que só escala este Deployment e lê seus pods. A regra de sudoers deixou de ser usada.
-- **Rede:** o pod usa a rede do cluster, e a internet chega pela entrada única (Traefik na `conta2-arm`, rota no repositório `infra-k3s`), que só aceita conexões vindas do Cloudflare. O Service tem IP fixo, `10.43.100.60:8080`, e o health check do deploy usa esse IP.
-- **Premissas do manifest:** `APP_PORT=8080`; `DATABASE_PATH`, `CLIENTS_CONFIG_PATH` e `WORKSPACE_DIR` dentro de `/opt/code-reviewer`; sem `GITLAB_REPOS_PATH` nem `SANDBOX_IMAGE`. Se o `.env` mudar alguma delas, ajuste as sondas, as montagens ou o acesso ao Docker no manifest antes.
-- **Logs:** `kubectl -n code-reviewer logs deploy/code-reviewer` (no admin do cluster). O kubelet faz a rotação, com bem menos que os 6 meses do journald, e a política de privacidade continua valendo ("até 6 meses").
-- **Voltar ao systemd:**
-  1. Apague o Deployment (`kubectl -n code-reviewer delete deploy code-reviewer`).
-  2. Volte o script de deploy: `sudo install -m 755 /usr/local/bin/code-reviewer-deploy.bak-systemd /usr/local/bin/code-reviewer-deploy`. Sem isso, o próximo deploy só mexeria no cluster e daria sucesso falso.
-  3. Habilite o `code-reviewer.service` e confira a regra de sudoers da seção 16.
+- **Imagem:** `ghcr.io/paulofh/code-reviewer`, privada, porque o binário leva o SDK privado.
+  - O CI publica uma tag por commit, e o `main` também como `:main`. É só amd64.
+  - Ela traz `git` e `ca-certificates` (a revisão agêntica clona repositórios) e roda como o usuário 10001, com a raiz só leitura.
+- **Sem disco do nó:** os checkouts da revisão agêntica (`WORKSPACE_DIR=/workspaces`) e o `/tmp` são `emptyDir` e somem com o pod.
+  - O pod roda em qualquer nó amd64 (as Micro, com a toleration de `tamanho=micro`), e o Pod Security do namespace é `restricted`.
+- **Banco:** o PostgreSQL compartilhado `banco/pg`, com banco e usuário `code-reviewer`. Como criar está na seção "Dar um banco a um app" do repositório `infra-k3s`.
+  - A senha é gerada na VPS e fica no Secret `banco/pg-code-reviewer`.
+  - O `DATABASE_URL` monta essa senha (codificada para URL) com o IP fixo `10.43.100.30:5432`.
+- **Variáveis:** ficam no Secret `code-reviewer-env`. `DATABASE_URL` e `AI_CONFIG_ENC_KEY` são obrigatórias.
+  - Para trocar uma variável sem imprimir as outras:
+    ```bash
+    K="sudo k3s kubectl -n code-reviewer"
+    $K patch secret code-reviewer-env --type=merge -p '{"stringData":{"LOG_LEVEL":"debug"}}'
+    $K rollout restart deploy/code-reviewer
+    ```
+- **Credencial da imagem:** Secret `ghcr-code-reviewer` (`kubernetes.io/dockerconfigjson`), de um token clássico do GitHub só com `read:packages`.
+  - Para criá-lo ou trocá-lo, rode na `vpsarm` o comando abaixo e digite o usuário e o token quando ele pedir. O token não passa pela linha de comando nem fica em arquivo:
+    ```bash
+    read -r -p 'usuário GitHub: ' u; read -r -s -p 'token read:packages: ' t; echo
+    printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$(printf '%s:%s' "$u" "$t" | base64 -w0)" \
+      | sudo k3s kubectl -n code-reviewer create secret generic ghcr-code-reviewer \
+          --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+          --dry-run=client -o yaml | sudo k3s kubectl apply -f -
+    unset u t
+    ```
+- **Deploy:** depois da sua aprovação no ambiente `production`, o CI manda por SSH só `<commit> sha256:<digest>` para `cr-deploy@147.15.56.190`, cuja chave só executa `/usr/local/bin/code-reviewer-deploy` ([`deploy/code-reviewer-deploy.sh`](../deploy/code-reviewer-deploy.sh)).
+  - O script recusa o que não for o último commit do `main` e faz `kubectl set image` com a conta `code-reviewer-deploy`.
+  - Depois espera o rollout e confere `https://reviewer.pauloholanda.com.br/healthz`. Se falhar, volta à imagem anterior.
+  - A conta só altera este Deployment e lê seus pods. A política `code-reviewer-deploy-so-imagem` recusa qualquer mudança dela que não seja a imagem, e a `code-reviewer-imagem-propria` só aceita imagens `ghcr.io/paulofh/code-reviewer`. Não há mais binário, sudoers nem `ARTIFACT_KEY`.
+- **Um pod por vez (`Recreate`):** a renovação do OAuth da conta Claude troca o refresh token, e dois pods renovando juntos invalidariam o do outro. O pod antigo tem 90 s para drenar as revisões em andamento.
+- **Logs:** `kubectl -n code-reviewer logs deploy/code-reviewer` no admin do cluster. O kubelet faz a rotação, e a política de privacidade continua valendo ("até 6 meses").
+
+### Retenção e apagamento no PostgreSQL
+
+O SQLite tinha `secure_delete`, `VACUUM` e `wal_checkpoint`: um dado apagado sumia do arquivo na hora. O PostgreSQL não tem equivalente.
+
+- **No banco vivo:** `DELETE` e `UPDATE` deixam a versão antiga da linha no arquivo até o autovacuum liberar o espaço, e os bytes só somem quando o espaço é reaproveitado.
+- **No WAL e nos backups:** o `banco/pg` arquiva o WAL e faz backup diário no Garage, guardados por 14 dias. O que foi apagado continua nos backups por até 14 dias.
+- **O que vale na prática:** o histórico de revisões sai do banco aos 12 meses (`PurgeEventsBefore`) e some dos backups até 14 dias depois. A política de privacidade (`web/src/views/PrivacyView.vue`) diz isso.
+- **Segredos:** chegam ao banco já cifrados (AES-256-GCM, `AI_CONFIG_ENC_KEY`), então o WAL e os backups também só guardam a versão cifrada.
+  - O `migrar-sqlite` recusa linhas de client em texto puro: elas iriam para o WAL e para os backups.
+
+### Migração do SQLite (feita em 2026-12-16)
+
+O comando [`tools/migrar-sqlite`](../tools/migrar-sqlite/main.go), num módulo Go à parte, copia o `reviewer.db` (esquema na versão 10) para um banco vazio, com os mesmos ids e os segredos ainda cifrados. Depois relê as duas pontas e decifra cada segredo com a chave:
+
+```bash
+cd tools/migrar-sqlite && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o migrar-sqlite .
+# na vpsarm, com o serviço parado e uma cópia do reviewer.db:
+DATABASE_URL="$(sudo k3s kubectl -n code-reviewer get secret code-reviewer-env -o jsonpath='{.data.DATABASE_URL}' | base64 -d)" \
+AI_CONFIG_ENC_KEY="$(sudo k3s kubectl -n code-reviewer get secret code-reviewer-env -o jsonpath='{.data.AI_CONFIG_ENC_KEY}' | base64 -d)" \
+  ./migrar-sqlite reviewer.db
+```
+
+**Rollback para o SQLite:** o banco antigo ficou intacto em `/opt/code-reviewer/data/reviewer.db`, na VM `code-reviewer`, com o binário antigo ao lado.
+1. Reaplique o manifest do commit `4309686` (`git show 4309686:deploy/k8s/code-reviewer.yaml`), que roda o binário de `/opt/code-reviewer` com `hostPath`. Antes, troque o `enforce: restricted` do namespace por `warn`.
+2. Devolva ao Secret o `DATABASE_PATH` (`./data/reviewer.db`) e o `CLIENTS_CONFIG_PATH` (`./clients.json`).
+3. Volte o script de deploy antigo (`git show 4309686:deploy/code-reviewer-deploy.sh`).
+
+O que foi gravado no Postgres depois da virada não volta para o SQLite.
 
 ---
 
@@ -456,116 +499,31 @@ sudo systemctl restart code-reviewer
 
 ### Deploy automático pelo GitHub Actions
 
-Cada push no `main` do GitHub testa e compila o binário em runners hospedados. O deploy então **espera sua aprovação** no ambiente `production`. Aprovado, o binário vai por SSH para o servidor, onde a chave do CI só consegue executar `/usr/local/bin/code-reviewer-deploy`. O script confere o checksum, recusa o que não for o último commit do `main`, troca o binário e volta ao anterior se o `/healthz` não responder.
+Descrito na seção "Produção atual: cluster k3s", acima. Como montar do zero:
 
-O servidor não precisa de token, código, Go nem Node para o deploy, então a seção 14 pode ser aplicada depois do primeiro deploy. A porta SSH precisa aceitar conexões da internet, por um host fora do proxy do Cloudflare.
+1. **Na `vpsarm`:** aplique o manifest e crie os Secrets `code-reviewer-env` e `ghcr-code-reviewer`.
+2. **Kubeconfig do deploy:** gere `~cr-deploy/.kube/code-reviewer-deploy.yaml` com o token do Secret `code-reviewer-deploy-token`, como faz o `k8s/kubeconfig-deploy.sh` do repositório do pad.
+3. **Na VM do deploy (`147.15.56.190`):**
+   - instale o script (troque `<ref>` pela branch; depois do merge, é `main`):
+     ```bash
+     curl -fsSL -o /tmp/cr-deploy.sh https://raw.githubusercontent.com/PauloFH/code-reviewer/<ref>/deploy/code-reviewer-deploy.sh \
+       && sudo install -o root -g root -m 755 /tmp/cr-deploy.sh /usr/local/bin/code-reviewer-deploy
+     rm -f /tmp/cr-deploy.sh
+     ```
+   - ele precisa de `git`, `curl`, `flock` e `kubectl`.
+4. **A chave do CI:** fica em `/etc/ssh/authorized_keys.d/cr-deploy`, de root, com `restrict,command="/usr/local/bin/code-reviewer-deploy"`.
+5. **No GitHub:** segredos `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS` e `DEPLOY_TARGET` e a variável `DEPLOY_PORT`, todos no ambiente `production` (só `main`, com a sua aprovação), mais o `CI_GIT_TOKEN` do repositório.
+   - O `ARTIFACT_KEY` e o `BUILD_RUNNER` não são mais usados e podem ser apagados.
 
-| Usuário | Papel | Dono de | Pode |
-|---|---|---|---|
-| `cr-deploy` | Deploy, entra só pela chave do CI | Diretório da aplicação e binário | Reiniciar este serviço |
-| `code-reviewer` | Roda o serviço, sem login | `.env`, `clients.json`, `data/` | Executar o binário |
+O script é de root e não se atualiza pelo deploy: se `deploy/code-reviewer-deploy.sh` mudar, reinstale-o. Para voltar a uma versão anterior, use `git revert` no `main`, porque o script recusa commits superados.
 
-**No servidor**, como `ubuntu`, confira primeiro o que o serviço usa hoje:
-
-```bash
-uname -m; . /etc/os-release; echo "$PRETTY_NAME"    # definem BUILD_RUNNER, abaixo
-sudo systemctl cat code-reviewer                    # confira User, WorkingDirectory e EnvironmentFile
-sudo grep -E '^(APP_PORT|DATABASE_PATH|WORKSPACE_DIR|CLIENTS_CONFIG_PATH|GITLAB_REPOS_PATH|SANDBOX_IMAGE)=' /opt/code-reviewer/.env
-grep -hE '^(AllowUsers|AllowGroups)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null   # se aparecer algo, inclua cr-deploy
-command -v git curl flock
-```
-
-Antes de continuar, resolva o que o `grep` do `.env` mostrar:
-
-- **Caminho fora de `data/`** (`DATABASE_PATH`, `WORKSPACE_DIR`) ou **`CLIENTS_CONFIG_PATH`**: dê acesso a `code-reviewer` nesses caminhos também.
-- **`APP_PORT` diferente de 8080**: ajuste o `HEALTH_URL` no comando da chave, adiante. No cluster, a porta também está fixa no manifest (porta do contêiner, Service e NetworkPolicy): mude os três junto.
-- **`GITLAB_REPOS_PATH`**: `code-reviewer` precisa de leitura no `@hashed`; sem isso, a revisão agêntica cai para o clone pela rede.
-- **`SANDBOX_IMAGE`**: a camada `execution` usa Docker, e o grupo `docker` equivale a root. Não adicione `code-reviewer` a esse grupo sem aceitar esse risco; sem o grupo, remova `SANDBOX_IMAGE` do `.env`, ou a IA pode ler o erro de acesso ao Docker como teste falho.
-
-Depois, crie o usuário de deploy, ajuste as posses e instale o script. O serviço fica parado por alguns segundos. Este bloco assume que o serviço já roda como `code-reviewer`, com `nologin` e sem outros direitos:
-
-```bash
-systemctl show -p User code-reviewer                # User=code-reviewer
-sudo adduser --disabled-password --gecos '' cr-deploy
-
-# cr-deploy só pode reiniciar este serviço; confira com sudo -l -U code-reviewer se sobrou regra para o serviço
-echo 'cr-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart code-reviewer' > /tmp/cr-sudoers
-sudo visudo -cf /tmp/cr-sudoers && sudo install -o root -g root -m 440 /tmp/cr-sudoers /etc/sudoers.d/code-reviewer-deploy
-rm -f /tmp/cr-sudoers
-
-sudo systemctl stop code-reviewer
-cd /opt/code-reviewer
-sudo chown cr-deploy:cr-deploy . code-reviewer
-sudo chmod 755 . code-reviewer
-sudo chown -R code-reviewer:code-reviewer data
-sudo chmod -R u=rwX,go= data
-sudo chown code-reviewer:code-reviewer .env clients.json
-sudo chmod 600 .env clients.json
-sudo systemctl start code-reviewer
-systemctl show -p User,ActiveState code-reviewer
-curl -fsS http://localhost:8080/healthz             # use o APP_PORT do .env, se for outro
-cd -
-
-# Instala o script fora do diretório da aplicação (troque <ref> pela branch; depois do merge, é main)
-curl -fsSL -o /tmp/cr-deploy.sh https://raw.githubusercontent.com/PauloFH/code-reviewer/<ref>/deploy/code-reviewer-deploy.sh \
-  && sudo install -o root -g root -m 755 /tmp/cr-deploy.sh /usr/local/bin/code-reviewer-deploy
-rm -f /tmp/cr-deploy.sh
-```
-
-Para voltar atrás antes de instalar a chave: `sudo chown code-reviewer:code-reviewer /opt/code-reviewer /opt/code-reviewer/code-reviewer` e devolva a regra de `sudo` a `code-reviewer`.
-
-**Na sua máquina**, gere a chave, crie o ambiente com aprovação e cadastre os segredos. A chave de deploy fica só no ambiente `production`, liberado depois da sua aprovação e só para o `main`:
-
-```bash
-HOST=<host-ssh-do-servidor>; PORT=22; R=PauloFH/code-reviewer
-D=$(mktemp -d)
-ssh-keygen -t ed25519 -N '' -C github-actions-deploy -f "$D/key"
-ssh-keyscan -t ed25519 -p "$PORT" "$HOST" > "$D/known_hosts"
-ssh-keygen -lf "$D/known_hosts"                     # confira com: sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-
-printf '{"reviewers":[{"type":"User","id":%s}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' "$(gh api user --jq .id)" \
-  | gh api -X PUT "repos/$R/environments/production" --input -
-gh api -X POST "repos/$R/environments/production/deployment-branch-policies" -f name=main
-
-gh secret set DEPLOY_SSH_KEY -R "$R" -e production < "$D/key"
-gh secret set DEPLOY_KNOWN_HOSTS -R "$R" -e production < "$D/known_hosts"
-gh secret set DEPLOY_TARGET -R "$R" -e production -b "cr-deploy@$HOST"
-gh variable set DEPLOY_PORT -R "$R" -e production -b "$PORT"
-gh variable set BUILD_RUNNER -R "$R" -b ubuntu-24.04     # ubuntu-24.04-arm se uname -m for aarch64; acompanhe a versão do Ubuntu
-openssl rand -base64 48 | gh secret set ARTIFACT_KEY -R "$R"
-gh secret set CI_GIT_TOKEN -R "$R"                       # token de leitura do SDK; o valor é pedido no terminal
-
-# PRs de fork precisam de aprovação para rodar; main sem force-push nem exclusão
-gh api -X PUT "repos/$R/actions/permissions/fork-pr-contributor-approval" -f approval_policy=all_external_contributors
-printf '{"required_status_checks":null,"enforce_admins":true,"required_pull_request_reviews":null,"restrictions":null,"allow_force_pushes":false,"allow_deletions":false}' \
-  | gh api -X PUT "repos/$R/branches/main/protection" --input -
-cat "$D/key.pub"
-```
-
-**De volta ao servidor**, autorize a chave só para o comando de deploy (cole a chave pública quando o `read` esperar). O arquivo é de root para `cr-deploy` não poder acrescentar outra chave:
-
-```bash
-read -r PUB
-sudo install -d -m 755 /etc/ssh/authorized_keys.d
-printf 'restrict,command="/usr/local/bin/code-reviewer-deploy" %s\n' "$PUB" \
-  | sudo install -o root -g root -m 644 /dev/stdin /etc/ssh/authorized_keys.d/cr-deploy
-printf 'Match User cr-deploy\n  AuthorizedKeysFile /etc/ssh/authorized_keys.d/cr-deploy\n' \
-  | sudo install -o root -g root -m 644 /dev/stdin /etc/ssh/sshd_config.d/10-cr-deploy.conf
-sudo sshd -t && sudo systemctl reload ssh
-unset PUB
-```
-
-Se `APP_PORT` não for 8080, use `command="HEALTH_URL=http://localhost:<porta>/healthz /usr/local/bin/code-reviewer-deploy"` no servidor com systemd. No cluster, o health check passa pelo Service: use `HEALTH_URL=http://10.43.100.60:<porta>/healthz`, depois de ajustar a porta no manifest.
-
-Depois, apague a chave local com `rm -rf "$D"`. O script é de root e não se atualiza pelo deploy: se `deploy/code-reviewer-deploy.sh` mudar, reinstale-o com o comando acima. Para voltar a uma versão anterior, use `git revert` no `main`: o script recusa commits superados.
-
-**Corte:** desligue o Actions no Gitea antes de enviar o workflow novo, porque, sem `.gitea/workflows`, o Gitea usaria `.github/workflows`. Em **Settings → Repository → Actions** no Gitea, desmarque Actions; depois, apague o segredo `CI_GIT_TOKEN` de lá, pare e desregistre o `act_runner` e revogue o token antigo, que ficou no `~/.gitconfig` do usuário do runner. O primeiro deploy pelo GitHub é o teste real: se o binário novo não subir, o script volta ao anterior.
+**PRs:** o CI roda em todo PR do próprio repositório e publica a imagem com a tag do commit, sem deploy. PR de fork não recebe segredos e não publica nada.
 
 Limites:
 
-- **Código aprovado:** ao aprovar um deploy, ele roda como `code-reviewer`, com acesso ao `.env` e ao banco; `retention-days: 1` faz o artefato expirar se a aprovação demorar mais de um dia, e aí basta refazer a execução. A barreira é a sua aprovação. Depois de um deploy malicioso, `git revert` não basta: troque os segredos.
-- **Token do SDK e `ARTIFACT_KEY`:** continuam como segredos do CI, ao alcance do código do commit no job de build.
-- **Chave de deploy:** quem a obtiver pode instalar qualquer binário, desde que informe o último commit do `main`. Ela só existe no ambiente `production`; o build não tem acesso a ela.
+- **Código aprovado:** ao aprovar um deploy, a imagem roda com o `DATABASE_URL` e a `AI_CONFIG_ENC_KEY`. A barreira é a sua aprovação. Depois de um deploy malicioso, `git revert` não basta: troque os segredos e a senha do banco.
+- **Token do SDK:** continua como segredo do CI, ao alcance do código do commit nos jobs de teste e de imagem.
+- **Chave de deploy:** quem a obtiver só consegue pôr no ar uma imagem `ghcr.io/paulofh/code-reviewer` já publicada, e só informando o último commit do `main`. Ela só existe no ambiente `production`.
 
 ---
 
@@ -593,8 +551,8 @@ printf '[Journal]\nMaxRetentionSec=6month\n' | sudo tee /etc/systemd/journald.co
 sudo systemctl restart systemd-journald
 ```
 
-Mudou um prazo aqui? Mude também em `web/src/views/PrivacyView.vue`. O histórico de revisões no SQLite já é
-apagado sozinho após 12 meses (`PurgeEventsBefore`, em `cmd/server/main.go`).
+Mudou um prazo aqui? Mude também em `web/src/views/PrivacyView.vue`. O histórico de revisões no banco já é
+apagado sozinho após 12 meses (`PurgeEventsBefore`, em `cmd/server/main.go`), e some dos backups do Postgres até 14 dias depois.
 
 ---
 
@@ -606,7 +564,7 @@ apagado sozinho após 12 meses (`PurgeEventsBefore`, em `cmd/server/main.go`).
 | RAM (Nginx) | ~5–10 MB |
 | CPU | ~0% (pico durante chamada à IA) |
 | Disco — binário | ~25 MB |
-| Disco — banco SQLite | cresce com o volume de reviews |
+| Banco (PostgreSQL do cluster) | cresce com o volume de reviews |
 
 ---
 
