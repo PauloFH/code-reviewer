@@ -202,19 +202,125 @@ jobs:
           secrets: |
             git_token=${{ secrets.CI_GIT_TOKEN }}
 
-  # Espera a aprovação do ambiente production. Sem checkout: nenhum código do commit roda perto da chave.
+  # Deploy pelo Flux (infra-k3s/apps/code-reviewer/gitops.yaml). O cluster segue o branch producao, que
+  # só tem a pasta k8s/, e só este job o avança, depois da aprovação no ambiente production: a aprovação
+  # vale para tudo que vai ao ar, imagem e manifest, e um merge no main não muda o cluster sozinho.
+  # Nenhum código do commit roda aqui: o job só usa git e yq sobre os arquivos, e ssh.
+  # O push com o GITHUB_TOKEN não dispara outro workflow (só workflow_dispatch e repository_dispatch
+  # disparariam), então o commit "deploy: code-reviewer ..." não roda o CI de novo.
   deploy:
     needs: image
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
+    concurrency: deploy-code-reviewer
+    # só este job escreve no repositório: o commit do digest no main e o branch producao
+    permissions:
+      contents: write
+    env:
+      IMAGEM: ghcr.io/paulofh/code-reviewer
     steps:
-      # A chave só executa deploy/code-reviewer-deploy.sh (forced command), que só troca a imagem
-      # do Deployment pelo digest recebido; ver docs/deployment.md.
-      - name: Deploy via SSH
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Autor dos commits do deploy
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      # O que foi aprovado é este commit. Três casos:
+      #   novo     a ponta do main é este commit: grava o digest da imagem dele no k8s/kustomization.yaml;
+      #   fixado   idem, mas o commit só muda o k8s/kustomization.yaml (um rollback por git revert, ou
+      #            um digest fixado à mão): vai ao ar o que o arquivo fixa, sem regravar;
+      #   repetir  a ponta é o "deploy: code-reviewer <este commit>" que uma execução anterior deste job
+      #            gravou (re-run depois de falhar no producao ou no esperar): segue dele.
+      # Fora disso o main andou durante a espera, e quem vale é a execução mais nova.
+      - name: O main ainda é o commit aprovado
+        id: alvo
+        run: |
+          set -eu
+          git fetch -q origin main
+          ponta=$(git rev-parse origin/main)
+          so_kustomization() { [ "$(git diff --name-only "$1^" "$1")" = k8s/kustomization.yaml ]; }
+          if [ "$ponta" = "$GITHUB_SHA" ]; then
+            if so_kustomization "$GITHUB_SHA"; then modo=fixado; else modo=novo; fi
+          elif [ "$(git rev-parse "$ponta^")" = "$GITHUB_SHA" ] && so_kustomization "$ponta" &&
+            [ "$(git log -1 --format=%s "$ponta")" = "deploy: code-reviewer ${GITHUB_SHA::7}" ] &&
+            [ "$(git log -1 --format=%an "$ponta")" = 'github-actions[bot]' ]; then
+            modo=repetir
+            git checkout -q "$ponta"
+          else
+            echo "::error::o main andou: aprove o deploy mais novo"
+            exit 3
+          fi
+          echo "modo: $modo"
+          echo "modo=$modo" >>"$GITHUB_OUTPUT"
+
+      # O digest que vai ao ar. No modo novo, o que o job image publicou para este commit (a imagem é
+      # privada e este job não tem credencial do GHCR); nos outros, o que o arquivo fixa.
+      - name: Digest da imagem
+        id: imagem
         env:
-          DIGEST: ${{ needs.image.outputs.digest }}
+          MODO: ${{ steps.alvo.outputs.modo }}
+          DIGEST_BUILD: ${{ needs.image.outputs.digest }}
+        run: |
+          set -eu
+          if [ "$MODO" = novo ]; then
+            digest=$DIGEST_BUILD
+          else
+            digest=$(yq '.images[] | select(.name == strenv(IMAGEM)) | .digest // ""' k8s/kustomization.yaml)
+          fi
+          if ! printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
+            echo "::error::digest inválido: '$digest'"
+            exit 1
+          fi
+          echo "vai ao ar: $IMAGEM@$digest"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+      # Sem --force: se o main andou desde a conferência, o push é recusado e nada vai ao ar (não há
+      # rebase de código que ninguém aprovou).
+      - name: Grava o digest no main
+        if: steps.alvo.outputs.modo == 'novo'
+        env:
+          DIGEST: ${{ steps.imagem.outputs.digest }}
+        run: |
+          set -eu
+          yq -i '(.images[] | select(.name == strenv(IMAGEM)) | .digest) = strenv(DIGEST)' k8s/kustomization.yaml
+          gravado=$(yq '.images[] | select(.name == strenv(IMAGEM)) | .digest' k8s/kustomization.yaml)
+          [ "$gravado" = "$DIGEST" ] || { echo "::error::k8s/kustomization.yaml ficou com $gravado"; exit 1; }
+          git diff -- k8s/kustomization.yaml
+          git commit -q -m "deploy: code-reviewer ${GITHUB_SHA::7}" -- k8s/kustomization.yaml
+          git push origin HEAD:refs/heads/main
+
+      # O producao recebe só a pasta k8s/ do commit (o Flux não lê o resto) e anda só em fast-forward:
+      # cada deploy é um commit novo sobre a ponta dele. Sem o resto do main, o avanço nunca leva os
+      # arquivos de .github/workflows, que o GITHUB_TOKEN não pode criar nem mudar num branch.
+      - name: Avança o producao
+        run: |
+          set -eu
+          arvore=$(printf '040000 tree %s\tk8s\n' "$(git rev-parse HEAD:k8s)" | git mktree)
+          msg="deploy: code-reviewer ${GITHUB_SHA::7} (k8s/ de main $(git rev-parse --short HEAD))"
+          if git ls-remote --exit-code origin refs/heads/producao >/dev/null; then
+            git fetch -q origin producao
+            pai=$(git rev-parse FETCH_HEAD)
+            if [ "$(git rev-parse "$pai^{tree}")" = "$arvore" ]; then
+              echo "o producao já tem este k8s/"
+              exit 0
+            fi
+            novo=$(git commit-tree "$arvore" -p "$pai" -m "$msg")
+          else
+            # na primeira vez o push cria o branch
+            novo=$(git commit-tree "$arvore" -m "$msg")
+          fi
+          git push origin "$novo:refs/heads/producao"
+
+      # A chave só executa deploy/code-reviewer-deploy.sh (forced command), que só lê o cluster: espera
+      # até 8 min o Flux aplicar, o rollout terminar e o /healthz público responder; ver docs/deployment.md.
+      - name: Espera o Flux aplicar e o serviço responder
+        env:
+          DIGEST: ${{ steps.imagem.outputs.digest }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_TARGET: ${{ secrets.DEPLOY_TARGET }}
@@ -232,4 +338,4 @@ jobs:
           ssh -i "$RUNNER_TEMP/deploy_key" -p "$DEPLOY_PORT" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o ServerAliveInterval=30 \
-            "$DEPLOY_TARGET" "$GITHUB_SHA $DIGEST" < /dev/null
+            "$DEPLOY_TARGET" "esperar $DIGEST" < /dev/null

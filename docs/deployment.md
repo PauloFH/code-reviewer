@@ -30,7 +30,12 @@ A porta 8080 **não é exposta** para a internet: a NetworkPolicy só deixa a en
 
 ## Produção atual: cluster k3s
 
-Tudo está em [`deploy/k8s/code-reviewer.yaml`](../deploy/k8s/code-reviewer.yaml). Aplique com `sudo k3s kubectl apply -f deploy/k8s/code-reviewer.yaml` na `vpsarm`.
+O cluster segue o GitOps do Flux, em duas partes:
+
+- **A carga** (Deployment e Service) está em [`k8s/`](../k8s/) deste repositório. O `k8s/kustomization.yaml` fixa o digest da imagem no ar. O Flux aplica a pasta a partir do branch `producao`, com a conta `code-reviewer/flux`, que só mexe em Deployments, Services, ConfigMaps, PVCs e Jobs deste namespace.
+- **O resto** fica no repositório `infra-k3s`, em `apps/code-reviewer/`, aplicado como cluster-admin: o Namespace, as políticas `code-reviewer-imagem-propria` e `code-reviewer-deploy-so-imagem`, a NetworkPolicy, a conta do deploy e o próprio tenant do Flux (GitRepository e Kustomization).
+
+Não aplique `k8s/` à mão: o Flux desfaz na reconciliação seguinte, e o caminho é o git. Para conferir uma mudança antes do merge, rode na `vpsarm` `kubectl diff --server-side --field-manager=kustomize-controller` com o resultado de `kubectl kustomize k8s`.
 
 - **Imagem:** `ghcr.io/paulofh/code-reviewer`, privada, porque o binário leva o SDK privado. É só amd64.
   - O CI publica com o segredo `GHCR_TOKEN`, um token clássico do dono só com `write:packages`. Nunca use o `GITHUB_TOKEN`: o pacote que ele cria fica ligado a este repositório público e herda a visibilidade dele, ou seja, nasce público, e o GitHub não deixa um pacote público voltar a privado. Foi o que aconteceu na primeira publicação, apagada em seguida.
@@ -59,10 +64,16 @@ Tudo está em [`deploy/k8s/code-reviewer.yaml`](../deploy/k8s/code-reviewer.yaml
           --dry-run=client -o yaml | sudo k3s kubectl apply -f -
     unset u t
     ```
-- **Deploy:** depois da sua aprovação no ambiente `production`, o CI manda por SSH só `<commit> sha256:<digest>` para `cr-deploy@147.15.56.190`, cuja chave só executa `/usr/local/bin/code-reviewer-deploy` ([`deploy/code-reviewer-deploy.sh`](../deploy/code-reviewer-deploy.sh)).
-  - O script recusa o que não for o último commit do `main` (confere de novo logo antes de trocar) e faz `kubectl set image` com a conta `code-reviewer-deploy`.
-  - Depois espera o rollout e confere `https://reviewer.pauloholanda.com.br/healthz`. Se falhar, volta à imagem anterior.
-  - A conta só altera este Deployment e lê seus pods. A política `code-reviewer-deploy-so-imagem` recusa qualquer mudança dela que não seja a imagem, e a `code-reviewer-imagem-propria` só aceita imagens `ghcr.io/paulofh/code-reviewer`. Não há mais binário, sudoers nem `ARTIFACT_KEY`.
+- **Deploy:** depois da sua aprovação no ambiente `production`, o job `deploy` do CI:
+  1. confere que o `main` ainda é o commit aprovado. Se andou, falha com "o main andou: aprove o deploy mais novo".
+  2. grava o digest que o job `image` publicou em `k8s/kustomization.yaml`, num commit `deploy: code-reviewer <commit>` do `github-actions[bot]` no `main`. O push é sem `--force`: se o `main` andou, ele é recusado e nada vai ao ar.
+  3. avança o branch `producao` com um commit que só tem a pasta `k8s/` desse commit. O Flux aplica em até 1 min.
+  4. manda por SSH só `esperar sha256:<digest>` para `cr-deploy@147.15.56.190`, cuja chave só executa `/usr/local/bin/code-reviewer-deploy` ([`deploy/code-reviewer-deploy.sh`](../deploy/code-reviewer-deploy.sh)). O script espera até 8 min o Deployment fixar o digest, o rollout terminar, o pod rodar essa imagem e `https://reviewer.pauloholanda.com.br/healthz` responder.
+  - A conta `code-reviewer-deploy` só lê o Deployment e os pods. A política `code-reviewer-imagem-propria` só aceita imagens `ghcr.io/paulofh/code-reviewer@sha256:`, inclusive vindas do Flux.
+  - Não há rollback automático: se a versão nova não sobe, o `Recreate` já tirou o pod antigo e o serviço fica fora do ar até o rollback abaixo.
+  - **Rollback:** faça `git revert` do commit `deploy: code-reviewer …` no `main`, dê push e aprove o deploy. O job vê que o commit só muda o `k8s/kustomization.yaml` e põe no ar o digest que o arquivo volta a fixar, sem regravar. Para tirar uma mudança de código de vez, reverta também o commit do código.
+  - **Re-run:** se o job falhar depois de gravar no `main` (no `producao` ou no `esperar`), re-execute-o. Ele segue do commit do bot já gravado.
+  - Depois de cada deploy, o `main` ganha o commit do bot: dê `git pull` antes do próximo push.
 - **Um pod por vez (`Recreate`):** a renovação do OAuth da conta Claude troca o refresh token, e dois pods renovando juntos invalidariam o do outro. O pod antigo tem 90 s para drenar as revisões em andamento.
 - **Logs:** `kubectl -n code-reviewer logs deploy/code-reviewer` no admin do cluster. O kubelet faz a rotação, e a política de privacidade continua valendo ("até 6 meses").
 
@@ -88,7 +99,7 @@ AI_CONFIG_ENC_KEY="$(sudo k3s kubectl -n code-reviewer get secret code-reviewer-
   ./migrar-sqlite reviewer.db
 ```
 
-**Rollback para o SQLite:** o banco antigo ficou intacto em `/opt/code-reviewer/data/reviewer.db`, na VM `code-reviewer`, com o binário antigo ao lado.
+**Rollback para o SQLite:** o banco antigo ficou intacto em `/opt/code-reviewer/data/reviewer.db`, na VM `code-reviewer`, com o binário antigo ao lado. Antes dos passos abaixo, suspenda as Kustomizations `flux-system/apps-code-reviewer` e `code-reviewer/code-reviewer` (`sudo k3s kubectl -n <ns> patch kustomization <nome> --type=merge -p '{"spec":{"suspend":true}}'`): senão o Flux recria a política e devolve o Deployment na reconciliação seguinte.
 1. Apague a política que só aceita a imagem do GHCR, ou ela recusa o Deployment antigo (conferido com `--dry-run=server`):
    ```bash
    sudo k3s kubectl delete validatingadmissionpolicybinding code-reviewer-imagem-propria
@@ -517,21 +528,29 @@ sudo systemctl restart code-reviewer
 
 Descrito na seção "Produção atual: cluster k3s", acima. Como montar do zero:
 
-1. **Na `vpsarm`:** aplique o manifest e crie os Secrets `code-reviewer-env` e `ghcr-code-reviewer`.
-2. **Kubeconfig do deploy:** gere `~cr-deploy/.kube/code-reviewer-deploy.yaml` com o token do Secret `code-reviewer-deploy-token`, como faz o `k8s/kubeconfig-deploy.sh` do repositório do pad.
-3. **Na VM do deploy (`147.15.56.190`):**
+1. **No `infra-k3s`:** `apps/code-reviewer/` e a Kustomization `apps-code-reviewer` em `flux/sync.yaml`. Na `vpsarm`, crie os Secrets `code-reviewer-env` e `ghcr-code-reviewer`.
+2. **O branch `producao`:** só com a pasta `k8s/` de um commit do `main`, e nunca a partir do `main` inteiro (o primeiro avanço do CI tiraria o `.github/` e poderia ser recusado):
+   ```bash
+   git fetch origin
+   M=$(git rev-parse origin/main)
+   arvore=$(printf '040000 tree %s\tk8s\n' "$(git rev-parse "$M:k8s")" | git mktree)
+   c=$(git commit-tree "$arvore" -m "producao: k8s/ de main ${M:0:7}")
+   git push origin "$c:refs/heads/producao"
+   ```
+3. **Kubeconfig do deploy:** gere `~cr-deploy/.kube/code-reviewer-deploy.yaml` com o token do Secret `code-reviewer-deploy-token`, como faz o `k8s/kubeconfig-deploy.sh` do repositório do pad.
+4. **Na VM do deploy (`147.15.56.190`):**
    - instale o script (troque `<ref>` pela branch; depois do merge, é `main`):
      ```bash
      curl -fsSL -o /tmp/cr-deploy.sh https://raw.githubusercontent.com/PauloFH/code-reviewer/<ref>/deploy/code-reviewer-deploy.sh \
        && sudo install -o root -g root -m 755 /tmp/cr-deploy.sh /usr/local/bin/code-reviewer-deploy
      rm -f /tmp/cr-deploy.sh
      ```
-   - ele precisa de `git`, `curl`, `flock` e `kubectl`.
-4. **A chave do CI:** fica em `/etc/ssh/authorized_keys.d/cr-deploy`, de root, com `restrict,command="/usr/local/bin/code-reviewer-deploy"`.
-5. **No GitHub:** segredos `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS` e `DEPLOY_TARGET` e a variável `DEPLOY_PORT`, todos no ambiente `production` (só `main`, com a sua aprovação), mais o `CI_GIT_TOKEN` e o `GHCR_TOKEN` do repositório.
+   - ele precisa de `curl` e `kubectl`.
+5. **A chave do CI:** fica em `/etc/ssh/authorized_keys.d/cr-deploy`, de root, com `restrict,command="/usr/local/bin/code-reviewer-deploy"`.
+6. **No GitHub:** segredos `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS` e `DEPLOY_TARGET` e a variável `DEPLOY_PORT`, todos no ambiente `production` (só `main`, com a sua aprovação), mais o `CI_GIT_TOKEN` e o `GHCR_TOKEN` do repositório.
    - O `ARTIFACT_KEY` e o `BUILD_RUNNER` não são mais usados e podem ser apagados.
 
-O script é de root e não se atualiza pelo deploy: se `deploy/code-reviewer-deploy.sh` mudar, reinstale-o. Para voltar a uma versão anterior, use `git revert` no `main`, porque o script recusa commits superados.
+O script é de root e não se atualiza pelo deploy: se `deploy/code-reviewer-deploy.sh` mudar, reinstale-o.
 
 **PRs:** o CI testa todo PR do próprio repositório. Só publica a imagem com o rótulo `publicar-imagem`, e nunca faz deploy. PR de fork não recebe segredos: roda só o front.
 
@@ -541,7 +560,8 @@ Limites:
 - **Token do SDK:** continua como segredo do CI, ao alcance do código do commit nos jobs de teste e de imagem.
 - **`GHCR_TOKEN`:** um token clássico com `write:packages` vale para todos os pacotes da conta, não só este. Quem o obtiver pode sobrescrever as imagens do pad e do kompraki também. Um token de escopo fino por pacote resolveria, mas o GHCR ainda não aceita token fino para push.
 - **Validade dos tokens:** o `GHCR_TOKEN` e o de leitura do cluster (Secret `ghcr-code-reviewer`) expiram na data escolhida ao criá-los, e a expiração não avisa. Sem o `GHCR_TOKEN`, o job da imagem falha. Sem o de leitura, o pod só não sobe quando cai num nó que ainda não tem a imagem em cache. Anote as datas e troque os dois antes delas, com os comandos da seção acima.
-- **Chave de deploy:** quem a obtiver só consegue pôr no ar uma imagem `ghcr.io/paulofh/code-reviewer` já publicada (do `main` ou de um PR com o rótulo `publicar-imagem`), e só informando o último commit do `main`. Ela só existe no ambiente `production`.
+- **Chave de deploy:** quem a obtiver só consegue esperar uma versão e conferir o `/healthz`; ela não muda nada no cluster. Ela só existe no ambiente `production`.
+- **Branch `producao`:** é o que vai ao ar. Quem tem escrita no repositório pode avançá-lo sem passar pela aprovação; um ruleset que barre apagar e force-push, como o do pad, evita ao menos que o histórico seja reescrito.
 
 ---
 
