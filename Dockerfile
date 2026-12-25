@@ -63,7 +63,7 @@ WORKDIR /app
 COPY --from=go-builder /app/code-reviewer /usr/local/bin/code-reviewer
 
 # Non-root with a read-only root filesystem in mind: everything written goes to
-# /tmp and WORKSPACE_DIR (emptyDir volumes in deploy/k8s), and git keeps HOME there.
+# /tmp and WORKSPACE_DIR (emptyDir volumes in k8s/), and git keeps HOME there.
 USER 10001:10001
 ENV HOME=/tmp WORKSPACE_DIR=/tmp/workspaces
 

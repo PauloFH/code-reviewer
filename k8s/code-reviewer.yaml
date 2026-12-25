@@ -1,0 +1,98 @@
+# Carga do Code Reviewer no cluster k3s: imagem própria (ghcr.io/paulofh/code-reviewer, privada, com o
+# SDK privado), dados no PostgreSQL compartilhado (banco/pg) e nada no disco do nó. O pod roda em qualquer
+# nó amd64 (as Micro, com a toleration do taint tamanho=micro).
+#
+# Aplicado pelo Flux (tenant code-reviewer, em infra-k3s/apps/code-reviewer/gitops.yaml) a partir do
+# branch producao, que só o job deploy do CI avança, depois da aprovação no ambiente production.
+# A imagem sai do k8s/kustomization.yaml: aplicar este arquivo sozinho (sem o kustomize) é recusado
+# pela política code-reviewer-imagem-propria, que só aceita imagem por digest.
+#
+# Ficam no infra-k3s (apps/code-reviewer/), aplicados como cluster-admin: o Namespace, as políticas
+# code-reviewer-imagem-propria e code-reviewer-deploy-so-imagem, a NetworkPolicy e a conta do deploy.
+# Fora do git, criados na VPS (docs/deployment.md):
+#   - Secret code-reviewer-env: as variáveis do app, com DATABASE_URL e AI_CONFIG_ENC_KEY;
+#   - Secret ghcr-code-reviewer: credencial read:packages para baixar a imagem.
+# Rede de pods, atrás da entrada única do cluster (Traefik na conta2-arm; a rota fica no repositório
+# infra-k3s). O Service tem IP fixo (10.43.100.60).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: code-reviewer
+  namespace: code-reviewer
+  labels: {app: code-reviewer}
+spec:
+  replicas: 1
+  # Um pod por vez: a renovação do OAuth da conta Claude troca o refresh token, e dois pods
+  # renovando juntos invalidariam o do outro. O pod antigo drena as revisões antes de sair.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: code-reviewer}
+  template:
+    metadata:
+      labels: {app: code-reviewer}
+    spec:
+      # Qualquer nó amd64 (a imagem é só amd64); os nós arm64 não têm taint e ganhariam o pod.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      tolerations:
+        - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
+      imagePullSecrets:
+        - name: ghcr-code-reviewer
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # o app espera até 30 s as revisões em andamento ao desligar
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsUser: 10001 # usuário code-reviewer da imagem
+        runAsGroup: 10001
+        fsGroup: 10001 # os emptyDir (/tmp e /workspaces) ficam graváveis pelo app
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: code-reviewer
+          # o digest vem do k8s/kustomization.yaml (images:)
+          image: ghcr.io/paulofh/code-reviewer
+          envFrom:
+            - secretRef: {name: code-reviewer-env}
+          env:
+            # sobrepõem o Secret: os checkouts da revisão agêntica ficam no emptyDir abaixo
+            - {name: WORKSPACE_DIR, value: /workspaces}
+            - {name: APP_PORT, value: "8080"}
+            # abaixo do limite de memória: o coletor do Go não conhece o teto do contêiner
+            - {name: GOMEMLIMIT, value: 200MiB}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: workspaces, mountPath: /workspaces}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+        # checkouts efêmeros da revisão agêntica: somem com o pod, nada fica no disco do nó
+        - name: workspaces
+          emptyDir: {sizeLimit: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: code-reviewer
+  namespace: code-reviewer
+spec:
+  clusterIP: 10.43.100.60
+  selector: {app: code-reviewer}
+  ports:
+    - {name: http, port: 8080, targetPort: http}

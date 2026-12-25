@@ -1,0 +1,13 @@
+# O que o Flux aplica deste repositório: só a carga do code-reviewer (o resto está no
+# infra-k3s/apps/code-reviewer/).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - code-reviewer.yaml
+# Gravado pelo job deploy do CI, depois da aprovação no ambiente production: o digest da imagem do
+# commit (o commit fica na mensagem "deploy: code-reviewer <commit>"). A imagem fica
+# ghcr.io/paulofh/code-reviewer@<digest>, a única forma que a política code-reviewer-imagem-propria
+# aceita: sem tag, porque uma tag pode mudar depois de aprovada e um digest não.
+images:
+  - name: ghcr.io/paulofh/code-reviewer
+    digest: sha256:8824a0f6a0c0235aa7a315fea1f079c44a647774e01ebc61df6d06aaffe99b71
