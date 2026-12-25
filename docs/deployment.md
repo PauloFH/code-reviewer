@@ -99,7 +99,7 @@ AI_CONFIG_ENC_KEY="$(sudo k3s kubectl -n code-reviewer get secret code-reviewer-
   ./migrar-sqlite reviewer.db
 ```
 
-**Rollback para o SQLite:** o banco antigo ficou intacto em `/opt/code-reviewer/data/reviewer.db`, na VM `code-reviewer`, com o binário antigo ao lado.
+**Rollback para o SQLite:** o banco antigo ficou intacto em `/opt/code-reviewer/data/reviewer.db`, na VM `code-reviewer`, com o binário antigo ao lado. Antes dos passos abaixo, suspenda as Kustomizations `flux-system/apps-code-reviewer` e `code-reviewer/code-reviewer` (`sudo k3s kubectl -n <ns> patch kustomization <nome> --type=merge -p '{"spec":{"suspend":true}}'`): senão o Flux recria a política e devolve o Deployment na reconciliação seguinte.
 1. Apague a política que só aceita a imagem do GHCR, ou ela recusa o Deployment antigo (conferido com `--dry-run=server`):
    ```bash
    sudo k3s kubectl delete validatingadmissionpolicybinding code-reviewer-imagem-propria
